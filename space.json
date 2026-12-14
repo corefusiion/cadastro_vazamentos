@@ -1,0 +1,8 @@
+{
+  "description": "Protótipo de sistema para empreiteira registrar correções de vazamento em rede de água e gerar a folha de cadastro com croqui técnico para a Embasa, com controle de metros de rede substituídos e número de vazamentos.",
+  "entry": "client/dist/index.html",
+  "name": "Cadastro de Correção de Vazamento — Ficha e Croqui",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "cadastro-de-correcao-de-vazamento-ficha-e-croqui"
+}

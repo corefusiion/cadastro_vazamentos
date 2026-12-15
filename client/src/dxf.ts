@@ -15,6 +15,7 @@ import {
   type GeoFonte,
 } from "./geo";
 import { parseRedesExistentes, rotuloRede, fmt } from "./croqui";
+import { SIMBOLOS } from "./simbolos";
 
 export interface PecaDxf {
   tipo: string;
@@ -22,6 +23,7 @@ export interface PecaDxf {
   material: string;
   pavimento: string;
   referencia: string;
+  prof?: string;
 }
 
 export interface PontoDxf {
@@ -35,6 +37,13 @@ export interface PontoDxf {
 }
 
 export interface FichaDxf {
+  ordemServico?: string;
+  referencia?: string;
+  amarracaoMeioFioM?: number;
+  amarracaoPontoFixo?: string;
+  amarracaoDistanciaM?: number;
+  responsavelObra?: string;
+  responsavelFuncao?: string;
   empreiteira: string;
   equipe: string;
   dataServico: string; // ISO
@@ -92,6 +101,7 @@ const LAYERS: [string, number, string][] = [
   ["CURVA_45", 5, "Continuous"],
   ["CURVA_22", 5, "Continuous"],
   ["DESCARGA", 5, "Continuous"],
+  ["FERRULLE", 5, "Continuous"],
   ["COORDENADA", 5, "Continuous"],
   ["_QUADRAS", 8, "Continuous"],
   ["_LOTES", 8, "Continuous"],
@@ -116,12 +126,13 @@ const ESTILOS: [string, string][] = [
   ["ARIAL", "arial.ttf"],
 ];
 
-// Blocos de peças do padrão (geometria simples, semelhante à legenda).
-// Cada bloco carrega os atributos MATCHKEY e NUMERO.
+// Blocos de peças do padrão Embasa, com a geometria real extraída do DWG
+// oficial (ver simbolos.ts). Cada bloco carrega os atributos MATCHKEY e
+// NUMERO, como no modelo.
 const BLOCOS = [
   "TE", "TE_B", "LUVA", "REDUCAO", "REGISTRO", "VALVULA", "HIDRANTE",
   "CAP", "CRUZETA", "CURVA_90_B", "CURVA_45_B", "CURVA_22_F", "DESCARGA",
-  "ADAPTADOR", "TUBO", "PECA_GENERICA",
+  "FERRULLE", "ADAPTADOR", "TUBO", "PECA_GENERICA",
 ] as const;
 
 function blocoELayerDaPeca(tipo: string): { bloco: string; layer: string } {
@@ -141,6 +152,7 @@ function blocoELayerDaPeca(tipo: string): { bloco: string; layer: string } {
   if (t.startsWith("CURVA 45") || t.startsWith("CURVA_45")) return { bloco: "CURVA_45_B", layer: "CURVA_45" };
   if (t.startsWith("CURVA 22") || t.startsWith("CURVA_22")) return { bloco: "CURVA_22_F", layer: "CURVA_22" };
   if (t.startsWith("DESCARGA")) return { bloco: "DESCARGA", layer: "DESCARGA" };
+  if (t.startsWith("FERRU")) return { bloco: "FERRULLE", layer: "FERRULLE" };
   return { bloco: "PECA_GENERICA", layer: "PADRAO" };
 }
 
@@ -216,12 +228,17 @@ function linha(
 function polilinha(
   b: DxfBuilder, ctx: EntidadeCtx, layer: string,
   pontos: [number, number][], fechada = false, largura = 0,
+  bulges: number[] = [],
 ): void {
   if (pontos.length < 2) return;
   entidadeBase(b, "LWPOLYLINE", layer, ctx);
   b.pares([100, "AcDbPolyline"], [90, pontos.length], [70, fechada ? 1 : 0]);
   if (largura > 0) b.par(43, largura);
-  for (const [x, y] of pontos) b.pares([10, x], [20, y]);
+  pontos.forEach(([x, y], i) => {
+    b.pares([10, x], [20, y]);
+    const bulge = bulges[i] ?? 0;
+    if (Math.abs(bulge) > 1e-9) b.par(42, bulge);
+  });
 }
 
 function circulo(
@@ -270,77 +287,29 @@ function attdef(
   );
 }
 
-/** Geometria simples de cada bloco de peça (unidade: metros, ~1,8 m). */
+/**
+ * Geometria de cada bloco de peça: a mesma do DWG oficial da Embasa
+ * (pontos e bulges extraídos do modelo, em simbolos.ts), inserida em
+ * escala 1 como no desenho original.
+ */
 function geometriaBloco(b: DxfBuilder, ctx: EntidadeCtx, nome: string): void {
   const L = "0"; // herda o layer do INSERT
-  switch (nome) {
-    case "LUVA":
-      arco(b, ctx, L, -0.45, 0, 0.9, 90, 270);
-      arco(b, ctx, L, 0.45, 0, 0.9, 270, 90);
-      break;
-    case "ADAPTADOR":
-      linha(b, ctx, L, -1.2, 0, 1.2, 0);
-      polilinha(b, ctx, L, [[-0.45, -0.35], [0.45, -0.35], [0.45, 0.35], [-0.45, 0.35]], true);
-      break;
-    case "REDUCAO":
-      linha(b, ctx, L, -1.2, 0, -0.7, 0);
-      polilinha(b, ctx, L, [[-0.7, -0.85], [-0.7, 0.85], [0.9, 0]], true);
-      linha(b, ctx, L, 0.9, 0, 1.2, 0);
-      break;
-    case "TE":
-    case "TE_B":
-      linha(b, ctx, L, -1.2, 0.35, 1.2, 0.35);
-      linha(b, ctx, L, 0, 0.35, 0, -0.8);
-      arco(b, ctx, L, 0, -0.8, 0.45, 180, 360);
-      arco(b, ctx, L, -1.2, 0.35, 0.4, 90, 270);
-      arco(b, ctx, L, 1.2, 0.35, 0.4, 270, 90);
-      break;
-    case "TUBO":
-      linha(b, ctx, L, -1.2, 0, 1.2, 0);
-      break;
-    case "REGISTRO":
-    case "VALVULA":
-      circulo(b, ctx, L, 0, 0, 0.75);
-      polilinha(b, ctx, L, [[-0.5, -0.5], [0.5, 0.5], [0.5, -0.5], [-0.5, 0.5]], true);
-      break;
-    case "HIDRANTE":
-      circulo(b, ctx, L, 0, 0, 0.7);
-      circulo(b, ctx, L, 0, 0, 0.3);
-      linha(b, ctx, L, 0, 0.7, 0, 1.2);
-      break;
-    case "CAP":
-      arco(b, ctx, L, 0, 0, 0.8, 90, 270);
-      linha(b, ctx, L, 0, -0.8, 0, 0.8);
-      linha(b, ctx, L, -1.2, 0, 0, 0);
-      break;
-    case "CRUZETA":
-      linha(b, ctx, L, -1.2, 0, 1.2, 0);
-      linha(b, ctx, L, 0, -1.1, 0, 1.1);
-      circulo(b, ctx, L, 0, 0, 0.35);
-      break;
-    case "CURVA_90_B":
-      arco(b, ctx, L, 0, 0, 0.9, 0, 90);
-      linha(b, ctx, L, 0.9, 0, 1.4, 0);
-      linha(b, ctx, L, 0, 0.9, 0, 1.4);
-      break;
-    case "CURVA_45_B":
-      arco(b, ctx, L, 0, 0, 0.9, 0, 45);
-      linha(b, ctx, L, 0.9, 0, 1.4, 0);
-      linha(b, ctx, L, 0.64, 0.64, 1.0, 1.0);
-      break;
-    case "CURVA_22_F":
-      arco(b, ctx, L, 0, 0, 1.1, 0, 22.5);
-      linha(b, ctx, L, 1.1, 0, 1.6, 0);
-      linha(b, ctx, L, 1.02, 0.42, 1.48, 0.61);
-      break;
-    case "DESCARGA":
-      linha(b, ctx, L, -1.2, 0, 0.4, 0);
-      linha(b, ctx, L, 0.4, 0, 0.4, -0.9);
-      polilinha(b, ctx, L, [[0.05, -0.9], [0.75, -0.9], [0.4, -1.35]], true);
-      break;
-    default:
-      circulo(b, ctx, L, 0, 0, 0.6);
-      circulo(b, ctx, L, 0, 0, 0.18);
+  const def = SIMBOLOS[nome];
+  if (!def) {
+    circulo(b, ctx, L, 0, 0, 1.8);
+    circulo(b, ctx, L, 0, 0, 0.55);
+    return;
+  }
+  for (const e of def.entidades) {
+    if (e.tipo === "polilinha") {
+      polilinha(b, ctx, L, e.pontos, false, 0, e.bulges);
+    } else if (e.tipo === "circulo") {
+      circulo(b, ctx, L, e.centro[0], e.centro[1], e.raio);
+    } else if (e.tipo === "arco") {
+      arco(b, ctx, L, e.centro[0], e.centro[1], e.raio, e.iniGraus, e.fimGraus);
+    } else {
+      linha(b, ctx, L, e.de[0], e.de[1], e.para[0], e.para[1]);
+    }
   }
 }
 
@@ -743,6 +712,11 @@ export function gerarDxf(f: FichaDxf): string {
   linhaTexto("EMBASA - GEOPROCESSAMENTO - UMBO", 3.2, "PADRAO", "EMBASA");
   linhaTexto("CONTROLE DE ATUALIZACAO CADASTRAL DE REDE DE AGUA", 2.6, "PADRAO", "EMBASA");
   linhaTexto(`TIPO DE SERVICO: ${f.tipoServico}`, 2.8, "TEXTO_EXTENSAOAGUA", "EMBASA");
+  if (f.ordemServico?.trim() || f.referencia?.trim()) {
+    linhaTexto(
+      `ORDEM DE SERVICO: ${f.ordemServico ?? ""}    REFERENCIA: ${f.referencia ?? ""}`,
+    );
+  }
   linhaTexto(`EMPRESA EXECUTORA: ${f.empreiteira}    EQUIPE: ${f.equipe}    DATA: ${dataBr(f.dataServico)}`);
   linhaTexto(
     `ENDERECO: ${f.logradouro}${f.numeroRef ? `, ${f.numeroRef}` : ""} - ${f.bairro} - ${f.municipio}`,
@@ -756,6 +730,19 @@ export function gerarDxf(f: FichaDxf): string {
   linhaTexto(
     `ESCAVACAO: COMP ${fmt(f.escCompM)} m  LARG ${fmt(f.escLargM)} m  PROF ${fmt(f.escProfM)} m`,
   );
+  if ((f.amarracaoMeioFioM ?? 0) > 0) {
+    linhaTexto(`AMARRACAO: DISTANCIA AO ALINHAMENTO PREDIAL/MEIO-FIO: ${fmt(f.amarracaoMeioFioM ?? 0)} m`);
+  }
+  if (f.amarracaoPontoFixo?.trim() || (f.amarracaoDistanciaM ?? 0) > 0) {
+    linhaTexto(
+      `AMARRACAO: DISTANCIA AO PONTO FIXO (${f.amarracaoPontoFixo ?? ""}): ${fmt(f.amarracaoDistanciaM ?? 0)} m`,
+    );
+  }
+  if (f.responsavelObra?.trim()) {
+    linhaTexto(
+      `RESPONSAVEL PELA OBRA/FISCALIZACAO: ${f.responsavelObra}${f.responsavelFuncao?.trim() ? ` - ${f.responsavelFuncao}` : ""}`,
+    );
+  }
   if (georreferenciado) {
     linhaTexto(
       `COORDENADA DA INTERVENCAO: E ${fmt(f.utmE)}  N ${fmt(f.utmN)}  UTM SIRGAS2000 24S  (LAT ${f.geoLat.toFixed(7)}  LON ${f.geoLon.toFixed(7)})`,
@@ -764,7 +751,9 @@ export function gerarDxf(f: FichaDxf): string {
     linhaTexto(
       f.geoFonte === "endereco"
         ? "FONTE DA COORDENADA: BUSCA PELO ENDERECO (OPENSTREETMAP/NOMINATIM)"
-        : "FONTE DA COORDENADA: INFORMADA (MATRICULA/SISTEMA EMBASA)",
+        : f.geoFonte === "simulacao"
+          ? "FONTE DA COORDENADA: SIMULACAO (REGISTRO FICTICIO DE TESTE)"
+          : "FONTE DA COORDENADA: INFORMADA (MATRICULA/SISTEMA EMBASA)",
       2.1, "COORDENADA",
     );
   } else {
@@ -778,7 +767,7 @@ export function gerarDxf(f: FichaDxf): string {
   pecas.forEach((p, i) => {
     const { bloco } = blocoELayerDaPeca(p.tipo);
     linhaTexto(
-      `${i + 1}. ${p.tipo} [${bloco}]  DN${p.dn}  ${p.material}  ${p.pavimento}  ${p.referencia}`,
+      `${i + 1}. ${p.tipo} [${bloco}]  DN${p.dn}  ${p.material}  ${p.pavimento}  ${p.referencia}${p.prof?.trim() ? `  PROF ${p.prof} m` : ""}`,
       2.1,
     );
   });

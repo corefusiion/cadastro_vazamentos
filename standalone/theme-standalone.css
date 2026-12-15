@@ -1,0 +1,11 @@
+/* CSS do standalone: mesmo tema do Space, com as utilidades de safe-area
+   definidas localmente (no Space quem fornece é o tailwindcss-safe-area). */
+@import "../client/src/theme.css";
+@source "../../client/src";
+
+@utility pt-safe {
+  padding-top: env(safe-area-inset-top, 0px);
+}
+@utility pb-safe {
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}

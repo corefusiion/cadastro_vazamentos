@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
@@ -16,18 +17,30 @@ import {
   type GeoFonte,
 } from "./geo";
 import { gerarDxf, nomeArquivoDxf, validarDxf, type FichaDxf } from "./dxf";
+import {
+  interpretarTabela,
+  linhaLoteVazia,
+  validarLinhaLote,
+  type LinhaLote,
+} from "./lote";
+import { baixarBlob, gerarZip, type ArquivoZip } from "./zip";
+import { Dashboard } from "./dashboard";
+import { caixaSimbolo, caminhoSvgSimbolo, simboloDaPeca } from "./simbolos";
+import { gerarDemandasSimulacao } from "./simulacao";
 import logoEmbasa from "./assets/logo-embasa.jpg";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Ficha = ApiResponse<typeof api, "listFichas">["fichas"][number];
 type Status = Ficha["status"];
-type Aba = "ficha" | "dados" | "registros" | "mapa";
+type Aba = "dashboard" | "ficha" | "dados" | "lote" | "registros" | "mapa";
 type Peca = Ficha["pecasLista"][number];
 type Ponto = Ficha["pontos"][number];
 
 interface Form {
   protocolo: string;
+  ordemServico: string;
+  referencia: string;
   dataServico: string;
   empreiteira: string;
   equipe: string;
@@ -68,6 +81,12 @@ interface Form {
   tipoServico: string;
   tipoServicoOutro: string;
   obsAdministrativo: string;
+  simulacao: boolean;
+  amarracaoMeioFioM: string;
+  amarracaoPontoFixo: string;
+  amarracaoDistanciaM: string;
+  responsavelObra: string;
+  responsavelFuncao: string;
   geoFonte: GeoFonte;
   geoLat: string;
   geoLon: string;
@@ -116,6 +135,8 @@ const dataBr = (iso: string): string => {
 // (Rua Mons. Gaspar Sadoc, 201, Costa Azul — SICAR 150460).
 const EXEMPLO: Form = {
   protocolo: "",
+  ordemServico: "",
+  referencia: "",
   dataServico: "2026-10-02",
   empreiteira: "NOVA BOLANDEIRA II",
   equipe: "310-A",
@@ -152,13 +173,13 @@ const EXEMPLO: Form = {
   escala: "SEM ESCALA",
   redesExistentes: "DN50 PVC; DN100 PVC; DN150 VINILFER",
   pecasLista: [
-    { tipo: "LUVA", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "SEM REF." },
-    { tipo: "LUVA", dn: "110", material: "PVC", pavimento: "ASFALTO", referencia: "" },
-    { tipo: "ADAPTADOR", dn: "63/50", material: "PEAD", pavimento: "ASFALTO", referencia: "" },
-    { tipo: "REDUÇÃO", dn: "100/85", material: "PVC", pavimento: "ASFALTO", referencia: "" },
-    { tipo: "REDUÇÃO", dn: "75/60", material: "PVC", pavimento: "ASFALTO", referencia: "" },
-    { tipo: "TUBO", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "" },
-    { tipo: "TÊ", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "" },
+    { tipo: "LUVA", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "SEM REF.", prof: "" },
+    { tipo: "LUVA", dn: "110", material: "PVC", pavimento: "ASFALTO", referencia: "", prof: "" },
+    { tipo: "ADAPTADOR", dn: "63/50", material: "PEAD", pavimento: "ASFALTO", referencia: "", prof: "" },
+    { tipo: "REDUÇÃO", dn: "100/85", material: "PVC", pavimento: "ASFALTO", referencia: "", prof: "" },
+    { tipo: "REDUÇÃO", dn: "75/60", material: "PVC", pavimento: "ASFALTO", referencia: "", prof: "" },
+    { tipo: "TUBO", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "", prof: "" },
+    { tipo: "TÊ", dn: "63", material: "PEAD", pavimento: "ASFALTO", referencia: "", prof: "" },
   ],
   pontos: [
     { numeroPeca: "", pontos: "A-B", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
@@ -169,6 +190,12 @@ const EXEMPLO: Form = {
   tipoServico: "Correção de vazamento",
   tipoServicoOutro: "",
   obsAdministrativo: "",
+  simulacao: false,
+  amarracaoMeioFioM: "",
+  amarracaoPontoFixo: "",
+  amarracaoDistanciaM: "",
+  responsavelObra: "",
+  responsavelFuncao: "",
   geoFonte: "",
   geoLat: "",
   geoLon: "",
@@ -189,7 +216,7 @@ const MATERIAIS_PECA = ["PVC", "PEAD", "VINILFER", "FoFo", "Aço", "Outro"];
 const TIPOS_PECA = [
   "LUVA", "ADAPTADOR", "REDUÇÃO", "TUBO", "TÊ", "TÊ B", "REGISTRO",
   "VÁLVULA", "HIDRANTE", "CAP", "CRUZETA", "CURVA 90", "CURVA 45",
-  "CURVA 22", "DESCARGA", "OUTRO",
+  "CURVA 22", "DESCARGA", "FERRULE", "OUTRO",
 ];
 const TIPOS_REDE = ["Rede de distribuição", "Rede adutora", "Ramal predial / ligação", "Rede de recalque"];
 const CAUSAS = [
@@ -208,6 +235,8 @@ function formDaFicha(f: Ficha): Form {
   const s = (v: number) => String(v).replace(".", ",");
   return {
     protocolo: f.protocolo,
+    ordemServico: f.ordemServico,
+    referencia: f.referencia,
     dataServico: f.dataServico,
     empreiteira: f.empreiteira,
     equipe: f.equipe,
@@ -248,7 +277,13 @@ function formDaFicha(f: Ficha): Form {
     tipoServico: TIPOS_SERVICO.includes(f.tipoServico) ? f.tipoServico : "Outro",
     tipoServicoOutro: TIPOS_SERVICO.includes(f.tipoServico) ? "" : f.tipoServico,
     obsAdministrativo: f.obsAdministrativo,
-    geoFonte: (f.geoFonte === "endereco" || f.geoFonte === "informada" ? f.geoFonte : "") as GeoFonte,
+    simulacao: f.simulacao,
+    amarracaoMeioFioM: f.amarracaoMeioFioM ? s(f.amarracaoMeioFioM) : "",
+    amarracaoPontoFixo: f.amarracaoPontoFixo,
+    amarracaoDistanciaM: f.amarracaoDistanciaM ? s(f.amarracaoDistanciaM) : "",
+    responsavelObra: f.responsavelObra,
+    responsavelFuncao: f.responsavelFuncao,
+    geoFonte: (f.geoFonte === "endereco" || f.geoFonte === "informada" || f.geoFonte === "simulacao" ? f.geoFonte : "") as GeoFonte,
     geoLat: f.geoLat ? String(f.geoLat) : "",
     geoLon: f.geoLon ? String(f.geoLon) : "",
     utmE: f.utmE ? String(Math.round(f.utmE * 100) / 100).replace(".", ",") : "",
@@ -296,7 +331,7 @@ function baixar(nome: string, conteudo: string, tipo: string) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
-const pecaVazia = (): Peca => ({ tipo: "LUVA", dn: "", material: "PVC", pavimento: "ASFALTO", referencia: "" });
+const pecaVazia = (): Peca => ({ tipo: "LUVA", dn: "", material: "PVC", pavimento: "ASFALTO", referencia: "", prof: "" });
 const pontoVazio = (): Ponto => ({
   numeroPeca: "", pontos: "", distancia: "", coordenada: "", prof: "", larg: "", comp: "",
 });
@@ -306,7 +341,7 @@ export function App() {
   const [form, setForm] = useState<Form>(EXEMPLO);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [ehExemplo, setEhExemplo] = useState(true);
-  const [aba, setAba] = useState<Aba>("ficha");
+  const [aba, setAba] = useState<Aba>("dashboard");
   const [busca, setBusca] = useState("");
   const [notice, setNotice] = useState("");
   const [erro, setErro] = useState("");
@@ -392,6 +427,8 @@ export function App() {
       api.saveFicha({
         id: editingId,
         protocolo: form.protocolo,
+        ordemServico: form.ordemServico,
+        referencia: form.referencia,
         dataServico: form.dataServico,
         empreiteira: form.empreiteira,
         equipe: form.equipe,
@@ -434,6 +471,12 @@ export function App() {
         pontos: form.pontos,
         tipoServico: tipoEfetivo(form),
         obsAdministrativo: form.obsAdministrativo,
+        simulacao: form.simulacao,
+        amarracaoMeioFioM: num(form.amarracaoMeioFioM),
+        amarracaoPontoFixo: form.amarracaoPontoFixo,
+        amarracaoDistanciaM: num(form.amarracaoDistanciaM),
+        responsavelObra: form.responsavelObra,
+        responsavelFuncao: form.responsavelFuncao,
         geoFonte: form.geoFonte,
         geoLat: num(form.geoLat),
         geoLon: num(form.geoLon),
@@ -481,6 +524,8 @@ export function App() {
     setForm({
       ...EXEMPLO,
       protocolo: "",
+      ordemServico: "",
+      referencia: "",
       dataServico: hoje(),
       empreiteira: form.empreiteira,
       equipe: form.equipe,
@@ -501,6 +546,12 @@ export function App() {
       tipoServico: "Correção de vazamento",
       tipoServicoOutro: "",
       obsAdministrativo: "",
+      simulacao: false,
+      amarracaoMeioFioM: "",
+      amarracaoPontoFixo: "",
+      amarracaoDistanciaM: "",
+      responsavelObra: "",
+      responsavelFuncao: "",
       geoFonte: "",
       geoLat: "",
       geoLon: "",
@@ -533,7 +584,7 @@ export function App() {
   const svgAtual = (): string => croquiRef.current?.querySelector("svg")?.outerHTML ?? "";
 
   const nomeArquivo = (prefixo: string) =>
-    `${prefixo}-${(form.numeroSicar || form.protocolo || form.logradouro || "vazamento").replace(/[^\w-]+/g, "-")}`;
+    `${prefixo}-${(form.numeroSicar || form.ordemServico || form.protocolo || form.logradouro || "vazamento").replace(/[^\w-]+/g, "-")}`;
 
   const baixarCroqui = () => {
     const svg = svgAtual();
@@ -547,6 +598,13 @@ export function App() {
   };
 
   const fichaDxfAtual = (): FichaDxf => ({
+    ordemServico: form.ordemServico,
+    referencia: form.referencia,
+    amarracaoMeioFioM: num(form.amarracaoMeioFioM),
+    amarracaoPontoFixo: form.amarracaoPontoFixo,
+    amarracaoDistanciaM: num(form.amarracaoDistanciaM),
+    responsavelObra: form.responsavelObra,
+    responsavelFuncao: form.responsavelFuncao,
     empreiteira: form.empreiteira,
     equipe: form.equipe,
     dataServico: form.dataServico,
@@ -735,6 +793,576 @@ export function App() {
     setGeoMsg("Georreferenciamento removido — croqui esquemático em coordenadas locais.");
   };
 
+
+  // ---------- Downloads a partir de uma ficha salva (lote/relatório) ----------
+  const fichaDxfDaFicha = (f: Ficha): FichaDxf => ({
+    ordemServico: f.ordemServico,
+    referencia: f.referencia,
+    amarracaoMeioFioM: f.amarracaoMeioFioM,
+    amarracaoPontoFixo: f.amarracaoPontoFixo,
+    amarracaoDistanciaM: f.amarracaoDistanciaM,
+    responsavelObra: f.responsavelObra,
+    responsavelFuncao: f.responsavelFuncao,
+    empreiteira: f.empreiteira,
+    equipe: f.equipe,
+    dataServico: f.dataServico,
+    zona: f.zona,
+    numeroCroqui: f.numeroCroqui,
+    matriculaSS: f.matriculaSS,
+    numeroSicar: f.numeroSicar,
+    folhaNumero: f.folhaNumero,
+    escala: f.escala,
+    logradouro: f.logradouro,
+    numeroRef: f.numeroRef,
+    bairro: f.bairro,
+    municipio: f.municipio,
+    transversal: f.transversal,
+    tipoServico: f.tipoServico,
+    material: f.material,
+    diametroMm: f.diametroMm,
+    trechoM: f.trechoM,
+    escCompM: f.escCompM,
+    escLargM: f.escLargM,
+    escProfM: f.escProfM,
+    pavimento: f.pavimento,
+    profundidadeRedeM: f.profundidadeRedeM,
+    ladoRua: f.ladoRua,
+    temRegistro: f.temRegistro,
+    temRamal: f.temRamal,
+    redesExistentes: f.redesExistentes,
+    observacoes: f.observacoes,
+    obsAdministrativo: f.obsAdministrativo,
+    pecasLista: f.pecasLista,
+    pontos: f.pontos,
+    geoFonte: (f.geoFonte === "endereco" || f.geoFonte === "informada" || f.geoFonte === "simulacao" ? f.geoFonte : "") as GeoFonte,
+    geoLat: f.geoLat,
+    geoLon: f.geoLon,
+    utmE: f.utmE,
+    utmN: f.utmN,
+    entorno: parseEntorno(f.entornoJson),
+  });
+
+  const nomeBaseFicha = (f: Ficha): string => {
+    const dxf = nomeArquivoDxf(fichaDxfDaFicha(f)).replace(/\.dxf$/i, "");
+    if (!dxf.startsWith("croqui-")) return dxf;
+    const base = [f.ordemServico ? `OS-${f.ordemServico}` : "", f.logradouro, f.numeroRef, f.bairro]
+      .filter(Boolean)
+      .join("-")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[^\w-]+/g, "-")
+      .replace(/-+/g, "-");
+    return base || dxf;
+  };
+
+  const svgDaFicha = (f: Ficha): string =>
+    renderToStaticMarkup(
+      <Croqui
+        d={{
+          logradouro: f.logradouro,
+          numeroRef: f.numeroRef,
+          transversal: f.transversal,
+          material: f.material,
+          diametroMm: f.diametroMm,
+          trechoM: f.trechoM,
+          escCompM: f.escCompM,
+          escLargM: f.escLargM,
+          afastamentoMeioFioM: f.afastamentoMeioFioM,
+          ladoRua: f.ladoRua,
+          posicaoPct: f.posicaoPct,
+          norte: f.norte,
+          temRegistro: f.temRegistro,
+          temRamal: f.temRamal,
+          redesExistentes: f.redesExistentes,
+          pecasTipos: f.pecasLista.map((p) => p.tipo),
+          entorno: parseEntorno(f.entornoJson),
+          centroUtm: f.utmE > 0 && f.utmN > 0 ? [f.utmE, f.utmN] : null,
+        }}
+      />,
+    );
+
+  const baixarFolhaDaFicha = (f: Ficha) => {
+    baixar(`${nomeBaseFicha(f)}-folha.html`, htmlFolhaOficial(formDaFicha(f), svgDaFicha(f)), "text/html");
+  };
+
+  const baixarDxfDaFicha = (f: Ficha) => {
+    const dxf = gerarDxf(fichaDxfDaFicha(f));
+    const validacao = validarDxf(dxf);
+    if (!validacao.ok) {
+      setErro(`O DXF de ${f.logradouro} não passou na validação: ${validacao.erros.join(" ")}`);
+      return;
+    }
+    baixar(`${nomeBaseFicha(f)}.dxf`, dxf, "application/dxf");
+  };
+
+  // ---------- Geração em lote ----------
+  interface PadroesLote {
+    empreiteira: string;
+    municipio: string;
+    equipe: string;
+    data: string;
+    servico: string;
+    material: string;
+    diametroMm: string;
+    trechoM: string;
+    pavimento: string;
+    profundidadeM: string;
+    zona: string;
+    redesExistentes: string;
+  }
+  type EstadoLinhaLote = "pendente" | "gerando" | "ok" | "atencao" | "erro";
+  interface ResultadoLinhaLote {
+    estado: EstadoLinhaLote;
+    detalhe: string;
+    ficha: Ficha | null;
+  }
+  const [textoColado, setTextoColado] = useState("");
+  const [linhasLote, setLinhasLote] = useState<LinhaLote[]>([]);
+  const [resultadosLote, setResultadosLote] = useState<ResultadoLinhaLote[]>([]);
+  const [msgLote, setMsgLote] = useState("");
+  const [gerandoLote, setGerandoLote] = useState(false);
+  const [progressoLote, setProgressoLote] = useState("");
+  const cancelarLoteRef = useRef(false);
+  const [padroesLote, setPadroesLote] = useState<PadroesLote>({
+    empreiteira: EXEMPLO.empreiteira,
+    municipio: "Salvador/BA",
+    equipe: EXEMPLO.equipe,
+    data: hoje(),
+    servico: "Correção de vazamento",
+    material: "PEAD",
+    diametroMm: "63",
+    trechoM: "6",
+    pavimento: "ASFALTO",
+    profundidadeM: "0,60",
+    zona: "",
+    redesExistentes: "",
+  });
+  const setPadraoLote = <K extends keyof PadroesLote>(chave: K, valor: PadroesLote[K]) =>
+    setPadroesLote((p) => ({ ...p, [chave]: valor }));
+
+  const osExistentes = useMemo(
+    () => new Set(fichas.map((f) => f.ordemServico.trim().toLowerCase()).filter(Boolean)),
+    [fichas],
+  );
+  const osDoLote = useMemo(() => {
+    const mapa = new Map<string, number>();
+    for (const l of linhasLote) {
+      const os = l.ordemServico.trim().toLowerCase();
+      if (os) mapa.set(os, (mapa.get(os) ?? 0) + 1);
+    }
+    return mapa;
+  }, [linhasLote]);
+
+  const adicionarLinhasLote = (novas: LinhaLote[], descricao: string) => {
+    if (novas.length === 0) {
+      setMsgLote("Nenhuma linha reconhecida. Cole a tabela com as colunas: ordem de serviço, logradouro, número, bairro, referência, serviço executado (e, se tiver, matrícula, equipe, data, observação).");
+      return;
+    }
+    setLinhasLote((atuais) => [...atuais, ...novas].slice(0, 100));
+    setResultadosLote((atuais) => [
+      ...atuais,
+      ...novas.map(() => ({ estado: "pendente" as EstadoLinhaLote, detalhe: "", ficha: null })),
+    ].slice(0, 100));
+    setMsgLote(`${descricao} Confira a prévia abaixo, ajuste o que precisar e toque em “Gerar lote”.`);
+  };
+
+  const interpretarColado = () => {
+    const { linhas, descricao } = interpretarTabela(textoColado);
+    adicionarLinhasLote(linhas, descricao);
+    if (linhas.length > 0) setTextoColado("");
+  };
+
+  const lerArquivoLote = async (arquivo: File) => {
+    const texto = await arquivo.text();
+    const { linhas, descricao } = interpretarTabela(texto);
+    adicionarLinhasLote(linhas, `Arquivo ${arquivo.name}: ${descricao}`);
+  };
+
+  const setLinhaLote = (i: number, chave: keyof LinhaLote, valor: string) => {
+    setLinhasLote((atuais) => atuais.map((l, j) => (j === i ? { ...l, [chave]: valor } : l)));
+    setResultadosLote((atuais) =>
+      atuais.map((r, j) => (j === i && r.estado !== "gerando" ? { estado: "pendente", detalhe: "", ficha: null } : r)),
+    );
+  };
+
+  const removerLinhaLote = (i: number) => {
+    setLinhasLote((atuais) => atuais.filter((_, j) => j !== i));
+    setResultadosLote((atuais) => atuais.filter((_, j) => j !== i));
+  };
+
+  const usarDadosDaFichaNosPadroes = () => {
+    setPadroesLote({
+      empreiteira: form.empreiteira,
+      municipio: form.municipio || "Salvador/BA",
+      equipe: form.equipe,
+      data: form.dataServico || hoje(),
+      servico: tipoEfetivo(form),
+      material: form.material,
+      diametroMm: form.diametroMm,
+      trechoM: form.trechoM,
+      pavimento: form.pavimento || "ASFALTO",
+      profundidadeM: form.profundidadeRedeM,
+      zona: form.zona,
+      redesExistentes: form.redesExistentes,
+    });
+    setMsgLote("Padrões do lote copiados da ficha atual (empresa, equipe, DN/material, trecho…).");
+  };
+
+  const gerarLote = async () => {
+    const validas = linhasLote
+      .map((linha, i) => ({ linha, i }))
+      .filter(({ linha }) => linha.logradouro.trim() !== "");
+    if (validas.length === 0) {
+      setMsgLote("Nenhuma linha válida para gerar: informe pelo menos o logradouro de cada demanda.");
+      return;
+    }
+    if (num(padroesLote.diametroMm) <= 0) {
+      setMsgLote("Informe o DN padrão da rede nova (mm) nos padrões do lote antes de gerar.");
+      return;
+    }
+    cancelarLoteRef.current = false;
+    setGerandoLote(true);
+    setMsgLote("");
+    let ok = 0;
+    let atencao = 0;
+    let erros = 0;
+    const atualizarResultado = (i: number, r: ResultadoLinhaLote) =>
+      setResultadosLote((atuais) => atuais.map((atual, j) => (j === i ? r : atual)));
+
+    for (let k = 0; k < validas.length; k++) {
+      if (cancelarLoteRef.current) {
+        setProgressoLote(`Geração interrompida em ${k}/${validas.length} — as fichas já geradas estão salvas.`);
+        break;
+      }
+      const { linha, i } = validas[k] as { linha: LinhaLote; i: number };
+      const rotulo = linha.ordemServico ? `OS ${linha.ordemServico}` : linha.logradouro;
+      setProgressoLote(
+        `Gerando ${k + 1}/${validas.length} — ${rotulo} · ${linha.logradouro}${linha.numero ? `, nº ${linha.numero}` : ""} (buscando endereço e entorno real…)`,
+      );
+      atualizarResultado(i, { estado: "gerando", detalhe: "Buscando endereço e entorno real…", ficha: null });
+      try {
+        const notas: string[] = [];
+        let lat = 0;
+        let lon = 0;
+        let utmE = 0;
+        let utmN = 0;
+        let entorno: Entorno | null = null;
+        const geo = await api.geocodificarEndereco({
+          logradouro: linha.logradouro,
+          numeroRef: linha.numero,
+          bairro: linha.bairro,
+          municipio: padroesLote.municipio || "Salvador/BA",
+        });
+        if (geo.ok) {
+          lat = geo.lat;
+          lon = geo.lon;
+          const utm = latLonParaUtm(lat, lon);
+          utmE = utm.e;
+          utmN = utm.n;
+          try {
+            const entornoResp = await api.buscarEntorno({ lat, lon, raioM: 120 });
+            if (entornoResp.ok && entornoResp.vias.length > 0) {
+              entorno = entornoParaUtm({ vias: entornoResp.vias, edificacoes: entornoResp.edificacoes });
+            } else {
+              notas.push("endereço localizado, mas o entorno real não veio — croqui esquemático nas coordenadas");
+            }
+          } catch {
+            notas.push("endereço localizado, mas a busca do entorno falhou — croqui esquemático nas coordenadas");
+          }
+        } else {
+          notas.push(
+            "endereço não encontrado no OpenStreetMap — ficha salva sem georreferenciamento (croqui esquemático); confira logradouro/bairro e georreferencie depois na ficha",
+          );
+        }
+
+        const dn = num(padroesLote.diametroMm);
+        const trecho = num(padroesLote.trechoM);
+        const servico = linha.servico.trim() || padroesLote.servico;
+        const pecasLista: Peca[] = [
+          { tipo: "LUVA", dn: String(dn), material: padroesLote.material, pavimento: padroesLote.pavimento, referencia: linha.referencia, prof: "" },
+          { tipo: "LUVA", dn: String(dn), material: padroesLote.material, pavimento: padroesLote.pavimento, referencia: "", prof: "" },
+          { tipo: "TUBO", dn: String(dn), material: padroesLote.material, pavimento: padroesLote.pavimento, referencia: "", prof: "" },
+        ];
+        const { ficha } = await api.saveFicha({
+          id: null,
+          protocolo: "",
+          ordemServico: linha.ordemServico,
+          referencia: linha.referencia,
+          dataServico: linha.data || padroesLote.data,
+          empreiteira: padroesLote.empreiteira,
+          equipe: linha.equipe || padroesLote.equipe,
+          responsavel: "",
+          municipio: padroesLote.municipio,
+          bairro: linha.bairro,
+          logradouro: linha.logradouro,
+          numeroRef: linha.numero,
+          transversal: "",
+          tipoRede: "Rede de distribuição",
+          material: padroesLote.material,
+          diametroMm: dn,
+          causa: servico.toLowerCase().includes("vazamento") ? "Rompimento da tubulação" : "",
+          trechoM: trecho,
+          escCompM: trecho,
+          escLargM: 0.6,
+          escProfM: 0.6,
+          pavimento: padroesLote.pavimento,
+          profundidadeRedeM: num(padroesLote.profundidadeM),
+          afastamentoMeioFioM: 0,
+          ladoRua: "norte",
+          posicaoPct: 50,
+          norte: "N",
+          temRegistro: false,
+          temRamal: false,
+          pecas: pecasLista.map((p) => `${p.tipo} DN${p.dn} ${p.material}`).join("; "),
+          observacoes: "",
+          status: "concluida",
+          zona: padroesLote.zona,
+          numeroCroqui: "",
+          matriculaSS: linha.matricula,
+          numeroSicar: "",
+          folhaNumero: "",
+          escala: "SEM ESCALA",
+          redesExistentes: padroesLote.redesExistentes,
+          pecasLista,
+          pontos: [
+            { numeroPeca: "", pontos: "A-B", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            { numeroPeca: "", pontos: "A1", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            { numeroPeca: "", pontos: "B1", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            {
+              numeroPeca: "", pontos: "", distancia: "", coordenada: "",
+              prof: "0,60", larg: "0,60",
+              comp: trecho ? String(trecho).replace(".", ",") : "",
+            },
+          ],
+          tipoServico: servico.slice(0, 120),
+          obsAdministrativo: linha.observacao,
+          simulacao: false,
+          amarracaoMeioFioM: 0,
+          amarracaoPontoFixo: "",
+          amarracaoDistanciaM: 0,
+          responsavelObra: "",
+          responsavelFuncao: "",
+          geoFonte: lat !== 0 ? "endereco" : "",
+          geoLat: lat,
+          geoLon: lon,
+          utmE,
+          utmN,
+          entornoJson: entorno ? JSON.stringify(entorno) : "",
+        });
+        if (notas.length > 0) {
+          atencao += 1;
+          atualizarResultado(i, { estado: "atencao", detalhe: notas.join("; ") + ".", ficha });
+        } else {
+          ok += 1;
+          atualizarResultado(i, {
+            estado: "ok",
+            detalhe: `Georreferenciada (UTM E ${fmtCoord(utmE)} · N ${fmtCoord(utmN)}) com entorno real — croqui na via real, folha e DXF prontos.`,
+            ficha,
+          });
+        }
+      } catch (e) {
+        erros += 1;
+        atualizarResultado(i, {
+          estado: "erro",
+          detalhe: `Não gerou: ${e instanceof Error ? e.message : "erro inesperado"}. Corrija a linha e gere de novo — o restante do lote não é afetado.`,
+          ficha: null,
+        });
+      }
+      // Pausa curta entre demandas (respeito ao Overpass; o Nominatim já é
+      // espaçado no servidor).
+      if (k + 1 < validas.length && !cancelarLoteRef.current) {
+        await new Promise((r) => setTimeout(r, 500));
+      }
+    }
+    setGerandoLote(false);
+    void queryClient.invalidateQueries({ queryKey: ["fichas"] });
+    if (!cancelarLoteRef.current) {
+      setProgressoLote(
+        `Lote concluído: ${ok} gerada(s) certinha(s)${atencao ? `, ${atencao} com atenção (ver relatório)` : ""}${erros ? `, ${erros} com erro` : ""}. ` +
+          "Todas estão em Cadastros executados e as georreferenciadas já aparecem no Mapa da unidade.",
+      );
+    }
+  };
+
+  const fichasDoLote = resultadosLote
+    .map((r) => r.ficha)
+    .filter((f): f is Ficha => f !== null);
+
+  const baixarZipDoLote = () => {
+    if (fichasDoLote.length === 0) return;
+    const arquivos: ArquivoZip[] = [];
+    const usados = new Map<string, number>();
+    const nomeUnico = (nome: string): string => {
+      const qtd = usados.get(nome) ?? 0;
+      usados.set(nome, qtd + 1);
+      if (qtd === 0) return nome;
+      const ponto = nome.lastIndexOf(".");
+      return ponto > 0 ? `${nome.slice(0, ponto)}-${qtd + 1}${nome.slice(ponto)}` : `${nome}-${qtd + 1}`;
+    };
+    const relatorio: string[] = [
+      "RELATÓRIO DE GERAÇÃO EM LOTE — CADASTRO DE REDE DE ÁGUA (EMBASA)",
+      `Gerado em ${new Date().toLocaleString("pt-BR")}`,
+      "",
+    ];
+    linhasLote.forEach((linha, i) => {
+      const r = resultadosLote[i];
+      const rotulo = `${linha.ordemServico ? `OS ${linha.ordemServico}` : "(sem OS)"} · ${linha.logradouro}${linha.numero ? `, nº ${linha.numero}` : ""}${linha.bairro ? ` — ${linha.bairro}` : ""} · ${linha.servico || padroesLote.servico}`;
+      if (!r || r.estado === "pendente") relatorio.push(`[não gerada] ${rotulo}`);
+      else if (r.estado === "ok") relatorio.push(`[ok] ${rotulo} — ${r.detalhe}`);
+      else if (r.estado === "atencao") relatorio.push(`[atenção] ${rotulo} — ${r.detalhe}`);
+      else if (r.estado === "erro") relatorio.push(`[erro] ${rotulo} — ${r.detalhe}`);
+      else relatorio.push(`[gerando] ${rotulo}`);
+    });
+    arquivos.push({ nome: "relatorio-do-lote.txt", conteudo: relatorio.join("\n") + "\n" });
+    for (const f of fichasDoLote) {
+      const base = nomeBaseFicha(f);
+      arquivos.push({
+        nome: nomeUnico(`${base}-folha.html`),
+        conteudo: htmlFolhaOficial(formDaFicha(f), svgDaFicha(f)),
+      });
+      const dxf = gerarDxf(fichaDxfDaFicha(f));
+      if (validarDxf(dxf).ok) {
+        arquivos.push({ nome: nomeUnico(`${base}.dxf`), conteudo: dxf });
+      }
+    }
+    const carimbo = hoje().replace(/-/g, "");
+    baixarBlob(`lote-cadastros-${carimbo}.zip`, gerarZip(arquivos));
+    setMsgLote(
+      `ZIP baixado com ${arquivos.length} arquivo(s): relatório do lote + folha A4 (HTML p/ imprimir/PDF) e DXF no padrão Embasa de cada ficha gerada.`,
+    );
+  };
+
+
+  // ---------- Modo de simulação/teste (50 croquis fictícios) ----------
+  const [simulando, setSimulando] = useState(false);
+  const [msgSimulacao, setMsgSimulacao] = useState("");
+  const fichasSimulacao = fichas.filter((f) => f.simulacao);
+
+  const gerarSimulacao = async () => {
+    if (fichasSimulacao.length > 0) {
+      setMsgSimulacao(
+        `Já há ${fichasSimulacao.length} registro(s) de simulação. Limpe a simulação antes de gerar outra, para não duplicar.`,
+      );
+      return;
+    }
+    setSimulando(true);
+    setMsgSimulacao("Gerando 50 croquis de simulação…");
+    try {
+      const demandas = gerarDemandasSimulacao(hoje(), 50);
+      for (let i = 0; i < demandas.length; i++) {
+        const d = demandas[i] as (typeof demandas)[number];
+        const utm = latLonParaUtm(d.lat, d.lon);
+        const pecasLista: Peca[] = d.pecasTipos.map((tipo) => ({
+          tipo,
+          dn: String(d.diametroMm),
+          material: d.material,
+          pavimento: d.pavimento,
+          referencia: "",
+          prof: "",
+        }));
+        await api.saveFicha({
+          id: null,
+          protocolo: "",
+          ordemServico: d.ordemServico,
+          referencia: d.referencia,
+          dataServico: d.dataServico,
+          empreiteira: form.empreiteira || EXEMPLO.empreiteira,
+          equipe: d.equipe,
+          responsavel: "",
+          municipio: d.municipio,
+          bairro: d.bairro,
+          logradouro: d.logradouro,
+          numeroRef: d.numeroRef,
+          transversal: "",
+          tipoRede: "Rede de distribuição",
+          material: d.material,
+          diametroMm: d.diametroMm,
+          causa: d.tipoServico === "Correção de vazamento" ? "Rompimento da tubulação" : "",
+          trechoM: d.trechoM,
+          escCompM: d.trechoM,
+          escLargM: 0.6,
+          escProfM: 0.6,
+          pavimento: d.pavimento,
+          profundidadeRedeM: 0.6,
+          afastamentoMeioFioM: 0,
+          ladoRua: "norte",
+          posicaoPct: 50,
+          norte: "N",
+          temRegistro: d.pecasTipos.includes("REGISTRO"),
+          temRamal: d.tipoServico === "Ligação nova",
+          pecas: pecasLista.map((p) => `${p.tipo} DN${p.dn} ${p.material}`).join("; "),
+          observacoes: "",
+          status: "concluida",
+          zona: d.zona,
+          numeroCroqui: "",
+          matriculaSS: d.matriculaSS,
+          numeroSicar: "",
+          folhaNumero: "",
+          escala: "SEM ESCALA",
+          redesExistentes: "DN50 PVC; DN100 PVC",
+          pecasLista,
+          pontos: [
+            { numeroPeca: "", pontos: "A-B", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            { numeroPeca: "", pontos: "A1", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            { numeroPeca: "", pontos: "B1", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
+            {
+              numeroPeca: "", pontos: "", distancia: "", coordenada: "",
+              prof: "0,60", larg: "0,60", comp: String(d.trechoM).replace(".", ","),
+            },
+          ],
+          tipoServico: d.tipoServico,
+          obsAdministrativo:
+            "Registro de SIMULAÇÃO para validação visual do sistema — dados fictícios, não é cadastro real.",
+          simulacao: true,
+          amarracaoMeioFioM: 0,
+          amarracaoPontoFixo: "",
+          amarracaoDistanciaM: 0,
+          responsavelObra: "",
+          responsavelFuncao: "",
+          geoFonte: "simulacao",
+          geoLat: d.lat,
+          geoLon: d.lon,
+          utmE: utm.e,
+          utmN: utm.n,
+          entornoJson: "",
+        });
+        if ((i + 1) % 10 === 0) setMsgSimulacao(`Gerando simulação… ${i + 1}/50`);
+      }
+      await queryClient.invalidateQueries({ queryKey: ["fichas"] });
+      setMsgSimulacao(
+        "Simulação ativa: 50 croquis fictícios gerados (Salvador e Lauro de Freitas, últimos ~60 dias). " +
+          "Dashboard, Cadastros executados e Mapa da unidade já refletem os registros de teste, marcados como SIMULAÇÃO.",
+      );
+    } catch (e) {
+      setMsgSimulacao(
+        `Falha ao gerar a simulação: ${e instanceof Error ? e.message : "erro inesperado"}. Os registros já criados podem ser removidos em “Limpar simulação”.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["fichas"] });
+    } finally {
+      setSimulando(false);
+    }
+  };
+
+  const limparSimulacao = async () => {
+    if (fichasSimulacao.length === 0) return;
+    setSimulando(true);
+    setMsgSimulacao(`Removendo ${fichasSimulacao.length} registro(s) de simulação…`);
+    try {
+      for (const f of fichasSimulacao) {
+        await api.deleteFicha({ id: f.id });
+      }
+      await queryClient.invalidateQueries({ queryKey: ["fichas"] });
+      setMsgSimulacao("Simulação removida. Os cadastros reais não foram tocados.");
+    } catch (e) {
+      setMsgSimulacao(
+        `Falha ao limpar a simulação: ${e instanceof Error ? e.message : "erro inesperado"}.`,
+      );
+      void queryClient.invalidateQueries({ queryKey: ["fichas"] });
+    } finally {
+      setSimulando(false);
+    }
+  };
+
   const totais = useMemo(() => {
     const metros = fichas.reduce((s, f) => s + f.trechoM, 0);
     const volume = fichas.reduce((s, f) => s + f.escCompM * f.escLargM * f.escProfM, 0);
@@ -768,7 +1396,7 @@ export function App() {
       const q = busca.trim().toLowerCase();
       if (!q) return true;
       return [
-        f.protocolo, f.logradouro, f.numeroRef, f.bairro, f.municipio, f.material,
+        f.protocolo, f.ordemServico, f.referencia, f.logradouro, f.numeroRef, f.bairro, f.municipio, f.material,
         f.numeroSicar, f.zona, f.matriculaSS, f.tipoServico, f.equipe, String(f.diametroMm),
       ]
         .join(" ").toLowerCase().includes(q);
@@ -850,7 +1478,8 @@ export function App() {
     return overlays;
   }, [mapaFiltradas]);
 
-  const painel = (qual: Aba) => `${aba === qual ? "block" : "hidden"} lg:block`;
+  const painel = (qual: Aba) => (aba === qual ? "block" : "hidden");
+  const mostrarFichaDados = aba === "ficha" || aba === "dados";
 
   return (
     <div className="min-h-screen text-[var(--text)]">
@@ -888,20 +1517,6 @@ export function App() {
             DN+material, pontos A/B/A1/B1, legenda de peças e tabelas organizadas.
           </p>
 
-          <div className="mt-7 grid grid-cols-2 gap-x-6 gap-y-5 sm:grid-cols-4">
-            {[
-              { rotulo: "Vazamentos cadastrados", valor: String(fichas.length) },
-              { rotulo: "Metros de rede substituídos", valor: `${fmt(totais.metros)} m` },
-              { rotulo: "Volume escavado", valor: `${fmt(totais.volume)} m³` },
-              { rotulo: "Bairros atendidos", valor: String(totais.porBairro.length) },
-            ].map((s) => (
-              <div key={s.rotulo} className="border-t border-[var(--border)] pt-3">
-                <div className="font-mono text-[22px] leading-none font-normal text-[var(--text)]">{s.valor}</div>
-                <div className="mt-2 text-[12px] font-normal text-[var(--dim)]">{s.rotulo}</div>
-              </div>
-            ))}
-          </div>
-
           {notice ? (
             <p role="status" className="mt-4 border border-[#cfe2f1] bg-[#eef5fa] px-3.5 py-2.5 text-sm font-normal text-[#43586c] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
               {notice}
@@ -913,10 +1528,12 @@ export function App() {
             </p>
           ) : null}
 
-          <div className="mt-6 grid grid-cols-4 border-b border-[var(--border)] lg:hidden" role="tablist" aria-label="Seções da ficha">
+          <div className="mt-6 grid grid-cols-3 border-b border-[var(--border)] sm:grid-cols-6" role="tablist" aria-label="Guias do sistema">
             {([
+              ["dashboard", "Dashboard"],
               ["ficha", "Folha e croqui"],
               ["dados", "Dados"],
+              ["lote", "Gerar em lote"],
               ["registros", `Cadastros executados (${fichas.length})`],
               ["mapa", "Mapa da unidade"],
             ] as [Aba, string][]).map(([qual, rotulo]) => (
@@ -924,9 +1541,9 @@ export function App() {
                 key={qual}
                 type="button"
                 role="tab"
-                aria-selected={aba === qual}
+                aria-selected={aba === qual || (qual === "ficha" && aba === "dados")}
                 onClick={() => setAba(qual)}
-                className={`-mb-px border-b px-1 text-[12.5px] leading-tight ${aba === qual ? "border-[#a9c6dc] font-medium text-[var(--text)]" : "border-transparent font-normal text-[var(--dim)]"}`}
+                className={`-mb-px min-h-11 border-b px-1 text-[12.5px] leading-tight sm:text-[13.5px] ${aba === qual || (qual === "ficha" && aba === "dados") ? "border-[#a9c6dc] font-medium text-[var(--text)]" : "border-transparent font-normal text-[var(--dim)]"}`}
               >
                 {rotulo}
               </button>
@@ -934,9 +1551,29 @@ export function App() {
           </div>
         </div>
 
-        <div className="mt-4 grid grid-cols-[minmax(0,1fr)] items-start gap-5 lg:grid-cols-[460px_minmax(0,1fr)]">
+        {/* ------- Dashboard (tela inicial) ------- */}
+        <section aria-label="Dashboard de produção" className={`${painel("dashboard")} no-print mt-4`}>
+          <Dashboard
+            fichas={fichas}
+            carregando={fichasQuery.isPending}
+            qtdSimulacao={fichasSimulacao.length}
+            simulando={simulando}
+            msgSimulacao={msgSimulacao}
+            onSimular={() => void gerarSimulacao()}
+            onLimparSimulacao={() => void limparSimulacao()}
+            onNovaFicha={novaFicha}
+            onIrPara={(qual) => setAba(qual)}
+            onAbrirFicha={(f) => {
+              abrirFicha(f);
+              setExpandidoId(f.id);
+              setAba("registros");
+            }}
+          />
+        </section>
+
+        <div className={`${mostrarFichaDados ? "grid" : "hidden"} mt-4 grid-cols-[minmax(0,1fr)] items-start gap-5 lg:grid-cols-[460px_minmax(0,1fr)]`}>
           {/* ------- Formulário ------- */}
-          <section aria-label="Dados do serviço" className={`${painel("dados")} no-print order-2 min-w-0 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6 lg:order-1`}>
+          <section aria-label="Dados do serviço" className={`${aba === "dados" ? "block" : "hidden"} lg:block no-print order-2 min-w-0 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6 lg:order-1`}>
             <div className="flex flex-col gap-6">
               <SecaoForm titulo="Dados da folha (cabeçalho)">
                 <Campo id="empreiteira" label="Empresa executora" className="col-span-2">
@@ -973,11 +1610,20 @@ export function App() {
                     ))}
                   </select>
                 </Campo>
-                <Campo id="protocolo" label="Protocolo / OS (interno)">
+                <Campo id="ordemServico" label="Ordem de Serviço (OS)">
+                  <input id="ordemServico" {...FIELDS.saveFicha.ordemServico} className={`${inputCls} font-mono`} value={form.ordemServico} onChange={(e) => set("ordemServico", e.target.value)} placeholder="Ex.: 2026/012345" />
+                </Campo>
+                <Campo id="protocolo" label="Protocolo (interno)">
                   <input id="protocolo" {...FIELDS.saveFicha.protocolo} className={inputCls} value={form.protocolo} onChange={(e) => set("protocolo", e.target.value)} />
                 </Campo>
                 <Campo id="responsavel" label="Responsável (interno)">
                   <input id="responsavel" {...FIELDS.saveFicha.responsavel} className={inputCls} value={form.responsavel} onChange={(e) => set("responsavel", e.target.value)} />
+                </Campo>
+                <Campo id="responsavelObra" label="Responsável pela obra / fiscalização (carimbo)">
+                  <input id="responsavelObra" {...FIELDS.saveFicha.responsavelObra} className={inputCls} value={form.responsavelObra} onChange={(e) => set("responsavelObra", e.target.value)} placeholder="Nome de quem responde pela obra" />
+                </Campo>
+                <Campo id="responsavelFuncao" label="Função do responsável">
+                  <input id="responsavelFuncao" {...FIELDS.saveFicha.responsavelFuncao} className={inputCls} value={form.responsavelFuncao} onChange={(e) => set("responsavelFuncao", e.target.value)} placeholder="Ex.: fiscal da obra, encarregado" />
                 </Campo>
               </SecaoForm>
 
@@ -996,6 +1642,9 @@ export function App() {
                 </Campo>
                 <Campo id="transversal" label="Rua transversal (esquina)">
                   <input id="transversal" {...FIELDS.saveFicha.transversal} className={inputCls} value={form.transversal} onChange={(e) => set("transversal", e.target.value)} />
+                </Campo>
+                <Campo id="referencia" label="Referência (ponto de referência)" className="col-span-2">
+                  <input id="referencia" {...FIELDS.saveFicha.referencia} className={inputCls} value={form.referencia} onChange={(e) => set("referencia", e.target.value)} placeholder="Ex.: em frente ao nº 210, esquina com a padaria" />
                 </Campo>
                 <Campo id="ladoRua" label="Posição da rede nova na via">
                   <select id="ladoRua" className={inputCls} value={form.ladoRua} onChange={(e) => set("ladoRua", e.target.value as LadoRua)}>
@@ -1282,6 +1931,10 @@ export function App() {
                           <span className={labelCls}>Referência</span>
                           <input {...FIELDS.saveFicha.pecasLista.referencia} aria-label={`Referência da peça ${i + 1}`} className={inputPequenoCls} value={p.referencia} onChange={(e) => setPeca(i, "referencia", e.target.value)} placeholder="Ex.: SEM REF." />
                         </label>
+                        <label className="block">
+                          <span className={labelCls}>Profundidade da peça (m, opcional)</span>
+                          <input {...FIELDS.saveFicha.pecasLista.prof} aria-label={`Profundidade da peça ${i + 1}`} className={`${inputPequenoCls} font-mono`} value={p.prof} onChange={(e) => setPeca(i, "prof", e.target.value)} placeholder="Ex.: 0,80" />
+                        </label>
                       </div>
                     </div>
                   ))}
@@ -1346,6 +1999,18 @@ export function App() {
                 </div>
               </fieldset>
 
+              <SecaoForm titulo="Amarrações a pontos fixos (opcional)">
+                <Campo id="amarracaoMeioFio" label="Distância ao alinhamento predial / meio-fio (m)">
+                  <input id="amarracaoMeioFio" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.amarracaoMeioFioM} onChange={(e) => set("amarracaoMeioFioM", e.target.value)} placeholder="Ex.: 1,20" />
+                </Campo>
+                <Campo id="amarracaoDistancia" label="Distância ao ponto fixo (m)">
+                  <input id="amarracaoDistancia" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.amarracaoDistanciaM} onChange={(e) => set("amarracaoDistanciaM", e.target.value)} placeholder="Ex.: 8,50" />
+                </Campo>
+                <Campo id="amarracaoPontoFixo" label="Ponto fixo de referência" className="col-span-2">
+                  <input id="amarracaoPontoFixo" {...FIELDS.saveFicha.amarracaoPontoFixo} className={inputCls} value={form.amarracaoPontoFixo} onChange={(e) => set("amarracaoPontoFixo", e.target.value)} placeholder="Ex.: poste nº 12345, esquina com a Rua Ceará, canto do imóvel nº 210" />
+                </Campo>
+              </SecaoForm>
+
               <SecaoForm titulo="Observações">
                 <Campo id="observacoes" label="Observação técnica (rodapé da folha)" className="col-span-2">
                   <textarea id="observacoes" {...FIELDS.saveFicha.observacoes} rows={3} className={inputCls} value={form.observacoes} onChange={(e) => set("observacoes", e.target.value)} placeholder="Ex.: A REDE DE DN 50 PVC ESTA NA VIA." />
@@ -1375,7 +2040,7 @@ export function App() {
           </section>
 
           {/* ------- Folha oficial ------- */}
-          <section aria-label="Folha de cadastro no padrão Embasa" className={`${painel("ficha")} order-1 min-w-0 lg:order-2 lg:sticky lg:top-[68px]`}>
+          <section aria-label="Folha de cadastro no padrão Embasa" className={`${aba === "ficha" ? "block" : "hidden"} lg:block order-1 min-w-0 lg:order-2 lg:sticky lg:top-[68px]`}>
             <div className="no-print mb-2.5 flex flex-wrap gap-2">
               <button type="button" onClick={baixarFicha} className="border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
                 Baixar folha (HTML p/ imprimir/PDF)
@@ -1399,6 +2064,334 @@ export function App() {
           </section>
         </div>
 
+        {/* ------- Gerar em lote ------- */}
+        <section aria-label="Gerar cadastros em lote" className={`${painel("lote")} no-print mt-4 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
+          <h2 className="text-lg font-medium">Gerar em lote</h2>
+          <p className="mt-1.5 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+            Cole as demandas (por exemplo, 20 ordens de serviço) e o sistema gera
+            todas as fichas de uma vez: para cada linha ele busca o
+            georreferenciamento pelo endereço, desenha o croqui na via real com
+            os símbolos técnicos das peças, salva em Cadastros executados e no
+            Mapa da unidade — a mesma folha e o mesmo DXF no padrão Embasa da
+            ficha individual, prontos para abrir no AutoCAD e salvar como DWG.
+          </p>
+
+          <div className="mt-5 grid gap-5 lg:grid-cols-2">
+            <div>
+              <label htmlFor="colarLote" className={labelCls}>
+                Colar tabela de demandas (Excel/planilha ou CSV)
+              </label>
+              <textarea
+                id="colarLote"
+                rows={7}
+                className={`${inputCls} font-mono text-[12.5px] leading-relaxed`}
+                value={textoColado}
+                onChange={(e) => setTextoColado(e.target.value)}
+                placeholder={
+                  "Ordem de Serviço\tLogradouro\tNúmero\tBairro\tReferência\tServiço executado\n" +
+                  "2026/012345\tRua Mons. Gaspar Sadoc\t201\tCosta Azul\tEm frente ao nº 210\tCorreção de vazamento\n" +
+                  "2026/012346\tAv. Octávio Mangabeira\t1200\tPituba\tEsquina com a Rua Ceará\tSubstituição de rede"
+                }
+              />
+              <p className="mt-1.5 text-[12.5px] leading-relaxed text-[var(--dim)]">
+                Colunas: ordem de serviço, logradouro, número do imóvel, bairro,
+                referência, serviço executado — e, se tiver, matrícula, equipe,
+                data e observação. Com cabeçalho, as colunas são reconhecidas
+                pelo nome; sem cabeçalho, vale essa ordem.
+              </p>
+              <div className="mt-2.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={interpretarColado}
+                  disabled={!textoColado.trim() || gerandoLote}
+                  className="min-h-11 border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] disabled:opacity-50 dark:border-[var(--border)]"
+                >
+                  Interpretar e adicionar à prévia
+                </button>
+                <label className="flex min-h-11 cursor-pointer items-center border border-[var(--border)] px-4 text-sm font-normal">
+                  Enviar arquivo CSV/TXT
+                  <input
+                    type="file"
+                    accept=".csv,.txt,.tsv,text/csv,text/plain"
+                    className="sr-only"
+                    aria-label="Enviar arquivo CSV ou TXT com as demandas"
+                    onChange={(e) => {
+                      const arquivo = e.target.files?.[0];
+                      if (arquivo) void lerArquivoLote(arquivo);
+                      e.target.value = "";
+                    }}
+                  />
+                </label>
+                <button
+                  type="button"
+                  onClick={() => adicionarLinhasLote([linhaLoteVazia()], "Linha manual adicionada.")}
+                  disabled={gerandoLote}
+                  className="min-h-11 border border-[var(--border)] px-4 text-sm font-normal disabled:opacity-50"
+                >
+                  + Linha manual
+                </button>
+              </div>
+            </div>
+
+            <fieldset className="border border-[var(--border)] bg-[var(--surface2)]/40 p-4">
+              <legend className="px-1 text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                Padrões técnicos do lote (editáveis)
+              </legend>
+              <p className="text-[12.5px] leading-relaxed text-[var(--dim)]">
+                Valem para os dados que a tabela não traz. Cada ficha gerada pode
+                ser aberta e ajustada depois em Cadastros executados.
+              </p>
+              <div className="mt-3 grid grid-cols-2 gap-3">
+                <Campo id="loteEmpreiteira" label="Empresa executora" className="col-span-2">
+                  <input id="loteEmpreiteira" {...FIELDS.saveFicha.empreiteira} className={inputCls} value={padroesLote.empreiteira} onChange={(e) => setPadraoLote("empreiteira", e.target.value)} />
+                </Campo>
+                <Campo id="loteMunicipio" label="Município">
+                  <input id="loteMunicipio" {...FIELDS.saveFicha.municipio} className={inputCls} value={padroesLote.municipio} onChange={(e) => setPadraoLote("municipio", e.target.value)} />
+                </Campo>
+                <Campo id="loteEquipe" label="Equipe padrão">
+                  <input id="loteEquipe" {...FIELDS.saveFicha.equipe} className={inputCls} value={padroesLote.equipe} onChange={(e) => setPadraoLote("equipe", e.target.value)} />
+                </Campo>
+                <Campo id="loteData" label="Data padrão">
+                  <input id="loteData" type="date" className={inputCls} value={padroesLote.data} onChange={(e) => setPadraoLote("data", e.target.value)} />
+                </Campo>
+                <Campo id="loteServico" label="Serviço padrão">
+                  <select id="loteServico" className={inputCls} value={padroesLote.servico} onChange={(e) => setPadraoLote("servico", e.target.value)}>
+                    {TIPOS_SERVICO.filter((t) => t !== "Outro").map((t) => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </Campo>
+                <Campo id="loteMaterial" label="Material da rede nova">
+                  <select id="loteMaterial" className={inputCls} value={padroesLote.material} onChange={(e) => setPadraoLote("material", e.target.value)}>
+                    {MATERIAIS.map((m) => <option key={m} value={m}>{m}</option>)}
+                  </select>
+                </Campo>
+                <Campo id="loteDiametro" label="DN padrão (mm) *">
+                  <input id="loteDiametro" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={padroesLote.diametroMm} onChange={(e) => setPadraoLote("diametroMm", e.target.value)} />
+                </Campo>
+                <Campo id="loteTrecho" label="Trecho padrão (m)">
+                  <input id="loteTrecho" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={padroesLote.trechoM} onChange={(e) => setPadraoLote("trechoM", e.target.value)} />
+                </Campo>
+                <Campo id="lotePavimento" label="Pavimento">
+                  <select id="lotePavimento" className={inputCls} value={padroesLote.pavimento} onChange={(e) => setPadraoLote("pavimento", e.target.value)}>
+                    {PAVIMENTOS.map((pv) => <option key={pv} value={pv}>{pv}</option>)}
+                  </select>
+                </Campo>
+                <Campo id="loteProfundidade" label="Profundidade da rede (m)">
+                  <input id="loteProfundidade" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={padroesLote.profundidadeM} onChange={(e) => setPadraoLote("profundidadeM", e.target.value)} />
+                </Campo>
+                <Campo id="loteZona" label="Zona">
+                  <input id="loteZona" {...FIELDS.saveFicha.zona} className={inputCls} value={padroesLote.zona} onChange={(e) => setPadraoLote("zona", e.target.value)} placeholder="Ex.: ZA 41" />
+                </Campo>
+                <Campo id="loteRedes" label="Redes existentes (separadas por ;)" className="col-span-2">
+                  <input id="loteRedes" {...FIELDS.saveFicha.redesExistentes} className={`${inputCls} font-mono text-[13px]`} value={padroesLote.redesExistentes} onChange={(e) => setPadraoLote("redesExistentes", e.target.value)} placeholder="DN50 PVC; DN100 PVC" />
+                </Campo>
+              </div>
+              <button
+                type="button"
+                onClick={usarDadosDaFichaNosPadroes}
+                className="mt-3 min-h-10 border border-[var(--border)] bg-transparent px-3.5 text-[13px] font-normal"
+              >
+                Usar dados da ficha atual como padrão
+              </button>
+            </fieldset>
+          </div>
+
+          {msgLote ? (
+            <p role="status" className="mt-4 border border-[#cfe2f1] bg-[#eef5fa] px-3.5 py-2.5 text-sm text-[#43586c] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
+              {msgLote}
+            </p>
+          ) : null}
+
+          {linhasLote.length > 0 ? (
+            <div className="mt-5">
+              <div className="flex flex-wrap items-center gap-2">
+                <h3 className="text-[15px] font-medium">
+                  Prévia do lote <span className="font-mono text-sm font-normal text-[var(--dim)]">({linhasLote.length} demanda(s))</span>
+                </h3>
+                <span className="text-[12.5px] text-[var(--dim)]">
+                  Edite qualquer campo antes de gerar. A busca de endereço leva
+                  alguns segundos por demanda (limite do OpenStreetMap).
+                </span>
+                <button
+                  type="button"
+                  disabled={gerandoLote}
+                  onClick={() => {
+                    setLinhasLote([]);
+                    setResultadosLote([]);
+                    setProgressoLote("");
+                    setMsgLote("");
+                  }}
+                  className="ml-auto min-h-10 border border-[var(--border)] px-3.5 text-[13px] font-normal disabled:opacity-50"
+                >
+                  Limpar prévia
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-3">
+                {linhasLote.map((linha, i) => {
+                  const { erros, avisos } = validarLinhaLote(linha, osExistentes, osDoLote);
+                  const resultado = resultadosLote[i];
+                  const campoLote = (
+                    chave: keyof LinhaLote,
+                    rotulo: string,
+                    props: Record<string, unknown> = {},
+                    classe = "",
+                  ) => (
+                    <label className={`block ${classe}`}>
+                      <span className={labelCls}>{rotulo}</span>
+                      <input
+                        {...props}
+                        aria-label={`${rotulo} da demanda ${i + 1}`}
+                        className={inputPequenoCls}
+                        value={linha[chave]}
+                        disabled={gerandoLote}
+                        onChange={(e) => setLinhaLote(i, chave, e.target.value)}
+                      />
+                    </label>
+                  );
+                  return (
+                    <div key={i} className="border border-[var(--border)] bg-[var(--surface2)]/40 p-3">
+                      <div className="grid grid-cols-2 gap-2 md:grid-cols-4 xl:grid-cols-10">
+                        {campoLote("ordemServico", "Ordem de Serviço", FIELDS.saveFicha.ordemServico)}
+                        {campoLote("logradouro", "Logradouro *", FIELDS.saveFicha.logradouro, "col-span-2")}
+                        {campoLote("numero", "Nº do imóvel", FIELDS.saveFicha.numeroRef)}
+                        {campoLote("bairro", "Bairro", FIELDS.saveFicha.bairro)}
+                        {campoLote("referencia", "Referência", FIELDS.saveFicha.referencia)}
+                        {campoLote("servico", "Serviço executado", FIELDS.saveFicha.tipoServico)}
+                        {campoLote("matricula", "Matrícula", FIELDS.saveFicha.matriculaSS)}
+                        {campoLote("equipe", "Equipe", FIELDS.saveFicha.equipe)}
+                        <label className="block">
+                          <span className={labelCls}>Data</span>
+                          <input
+                            type="date"
+                            aria-label={`Data da demanda ${i + 1}`}
+                            className={inputPequenoCls}
+                            value={linha.data}
+                            disabled={gerandoLote}
+                            onChange={(e) => setLinhaLote(i, "data", e.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                        <span className="font-mono text-[12px] text-[var(--dim)]">#{i + 1}</span>
+                        {erros.length > 0 ? (
+                          <span className="text-[12.5px] font-medium text-[#9a4a3c]">
+                            Não gera: {erros.join("; ")}
+                          </span>
+                        ) : null}
+                        {avisos.length > 0 ? (
+                          <span className="text-[12.5px] text-[#8a6d4f]">Atenção: {avisos.join("; ")}</span>
+                        ) : null}
+                        {resultado && resultado.estado !== "pendente" ? (
+                          <span
+                            className={`text-[12.5px] ${
+                              resultado.estado === "ok"
+                                ? "font-medium text-[#4c6b57]"
+                                : resultado.estado === "erro"
+                                  ? "font-medium text-[#9a4a3c]"
+                                  : "text-[#8a6d4f]"
+                            }`}
+                          >
+                            {resultado.estado === "gerando"
+                              ? "Gerando…"
+                              : resultado.estado === "ok"
+                                ? "✓ Gerada"
+                                : resultado.estado === "atencao"
+                                  ? "Gerada com atenção"
+                                  : "Erro"}
+                            {resultado.detalhe ? ` — ${resultado.detalhe}` : ""}
+                          </span>
+                        ) : null}
+                        <span className="ml-auto flex gap-1.5">
+                          {resultado?.ficha ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const f = resultado.ficha as Ficha;
+                                  abrirFicha(f);
+                                  setExpandidoId(f.id);
+                                  setAba("registros");
+                                }}
+                                className="min-h-9 border border-[#bcd4e8] bg-[var(--accent)] px-3 text-[13px] font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                              >
+                                Abrir ficha
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => baixarFolhaDaFicha(resultado.ficha as Ficha)}
+                                className="min-h-9 border border-[var(--border)] px-3 text-[13px] font-normal"
+                              >
+                                Folha
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => baixarDxfDaFicha(resultado.ficha as Ficha)}
+                                className="min-h-9 border border-[var(--border)] px-3 text-[13px] font-normal"
+                              >
+                                DXF
+                              </button>
+                            </>
+                          ) : null}
+                          <button
+                            type="button"
+                            aria-label={`Remover demanda ${i + 1} da prévia`}
+                            disabled={gerandoLote}
+                            onClick={() => removerLinhaLote(i)}
+                            className="min-h-9 border border-[var(--border)] px-2.5 text-sm text-[var(--dim)] disabled:opacity-50"
+                          >
+                            ✕
+                          </button>
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="mt-4 flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => void gerarLote()}
+                  disabled={gerandoLote}
+                  className="min-h-12 border border-[#bcd4e8] bg-[var(--accent)] px-5 text-[15px] font-medium text-[var(--on-accent)] disabled:opacity-60 dark:border-[var(--border)]"
+                >
+                  {gerandoLote ? "Gerando lote…" : `Gerar lote (${linhasLote.filter((l) => l.logradouro.trim()).length} demanda(s))`}
+                </button>
+                {gerandoLote ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      cancelarLoteRef.current = true;
+                    }}
+                    className="min-h-12 border border-[var(--border)] px-4 text-sm font-normal"
+                  >
+                    Interromper após a atual
+                  </button>
+                ) : null}
+                {fichasDoLote.length > 0 && !gerandoLote ? (
+                  <button
+                    type="button"
+                    onClick={baixarZipDoLote}
+                    className="min-h-12 border border-[#bcd4e8] bg-[var(--accent)] px-5 text-[15px] font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                  >
+                    Baixar tudo (.zip) — {fichasDoLote.length} folha(s) + DXF(s)
+                  </button>
+                ) : null}
+              </div>
+              {progressoLote ? (
+                <p role="status" className="mt-3 border border-[var(--border)] bg-[var(--surface2)]/60 px-3.5 py-2.5 text-sm leading-relaxed">
+                  {progressoLote}
+                </p>
+              ) : null}
+            </div>
+          ) : (
+            <p className="mt-5 border border-dashed border-[var(--border)] px-4 py-6 text-center text-sm text-[var(--dim)]">
+              Nenhuma demanda na prévia ainda. Cole a tabela acima (vale colar
+              direto do Excel), envie um CSV ou adicione linhas manualmente.
+            </p>
+          )}
+        </section>
+
         {/* ------- Cadastros executados ------- */}
         <section aria-label="Cadastros executados" className={`${painel("registros")} no-print mt-6 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
           <div className="flex flex-wrap items-center gap-3">
@@ -1406,11 +2399,11 @@ export function App() {
               Cadastros executados <span className="font-mono text-sm font-normal text-[var(--dim)]">({fichas.length})</span>
             </h2>
             <input
-              aria-label="Buscar cadastros por matrícula, bairro, logradouro ou serviço"
+              aria-label="Buscar cadastros por ordem de serviço, matrícula, bairro, logradouro ou serviço"
               className={`${inputCls} max-w-xs`}
               value={busca}
               onChange={(e) => setBusca(e.target.value)}
-              placeholder="Buscar matrícula, bairro, rua, serviço…"
+              placeholder="Buscar OS, matrícula, bairro, rua, serviço…"
             />
           </div>
 
@@ -1440,10 +2433,10 @@ export function App() {
               <p className="py-6 text-center text-sm text-[var(--dim)]">Nenhum cadastro encontrado para “{busca}”.</p>
             ) : (
               <div className="overflow-x-auto border border-[var(--border)]">
-                <table className="w-full min-w-[880px] border-collapse text-left">
+                <table className="w-full min-w-[980px] border-collapse text-left">
                   <thead>
                     <tr className="bg-[var(--surface2)]/70">
-                      {["Matrícula", "Bairro", "Logradouro", "Referência", "Serviço executado"].map((h) => (
+                      {["Ordem de Serviço", "Matrícula", "Bairro", "Logradouro", "Referência", "Serviço executado"].map((h) => (
                         <th key={h} className="border-b border-[var(--border)] px-3 py-2.5 text-[11px] font-medium tracking-[0.12em] text-[var(--dim)] uppercase">
                           {h}
                         </th>
@@ -1468,6 +2461,7 @@ export function App() {
                   <tbody>
                     {fichasFiltradas.map((f) => {
                       const referencia =
+                        f.referencia ||
                         f.transversal ||
                         f.pecasLista.find((p) => p.referencia)?.referencia ||
                         "—";
@@ -1477,6 +2471,14 @@ export function App() {
                           key={f.id}
                           className={`border-b border-[var(--border)] align-top ${expandido ? "bg-[#eef5fa] dark:bg-[var(--surface2)]" : ""}`}
                         >
+                          <td className="px-3 py-2.5 font-mono text-[13px] font-medium whitespace-nowrap">
+                            {f.ordemServico || "—"}
+                            {f.simulacao ? (
+                              <span className="mt-1 block w-fit border border-[#d9bda6] bg-[#faf3ec] px-1.5 py-0.5 font-sans text-[10px] font-semibold tracking-[0.14em] text-[#8a6d4f] dark:border-[var(--border)] dark:bg-[var(--surface2)]">
+                                SIMULAÇÃO
+                              </span>
+                            ) : null}
+                          </td>
                           <td className="px-3 py-2.5 font-mono text-[13px]">{f.matriculaSS || "—"}</td>
                           <td className="px-3 py-2.5 text-[13.5px]">{f.bairro || "—"}</td>
                           <td className="px-3 py-2.5 text-[13.5px] font-medium">
@@ -1801,27 +2803,19 @@ function Icone({ nome, className = "h-4 w-4" }: { nome: string; className?: stri
 }
 
 
-// Legenda de blocos como no modelo: DNs simples do mesmo tipo viram par
-// (ex.: luvas 63 e 110 -> LUVA 110/63) e o bloco do tê é "TÊ B".
-function legendaPecas(pecas: Peca[]): { tipo: string; dn: string }[] {
-  const ordem: string[] = [];
-  const grupos = new Map<string, string[]>();
+// Legenda de blocos como no modelo oficial: uma linha por peça distinta
+// (tipo + DN + material). DN em par (ex.: 110/63) só aparece quando foi
+// informado como par na própria peça — peças separadas nunca são fundidas
+// numa falsa peça de transição.
+function legendaPecas(pecas: Peca[]): { tipo: string; dn: string; material: string }[] {
+  const vistos = new Set<string>();
+  const linhas: { tipo: string; dn: string; material: string }[] = [];
   for (const p of pecas) {
     const tipo = p.tipo.trim().toUpperCase() === "TÊ" ? "TÊ B" : p.tipo;
-    if (!grupos.has(tipo)) { grupos.set(tipo, []); ordem.push(tipo); }
-    grupos.get(tipo)?.push(p.dn.trim());
-  }
-  const linhas: { tipo: string; dn: string }[] = [];
-  for (const tipo of ordem) {
-    const dns = grupos.get(tipo) ?? [];
-    const pares = dns.filter((d) => d.includes("/"));
-    const simples = dns.filter((d) => d && !d.includes("/"));
-    for (const par of pares) linhas.push({ tipo, dn: par });
-    if (simples.length) {
-      const ordenados = [...new Set(simples)].sort((a, b) => num(b) - num(a));
-      linhas.push({ tipo, dn: ordenados.join("/") });
-    }
-    if (!pares.length && !simples.length) linhas.push({ tipo, dn: "" });
+    const chave = `${tipo}|${p.dn.trim()}|${p.material.trim()}`;
+    if (vistos.has(chave)) continue;
+    vistos.add(chave);
+    linhas.push({ tipo, dn: p.dn.trim(), material: p.material.trim() });
   }
   return linhas;
 }
@@ -1879,6 +2873,11 @@ function FolhaOficial({
           <p className="mt-1.5 text-[11px] font-normal tracking-[0.24em] text-[#93a5b5] uppercase sm:text-[12px]">
             Controle de atualização cadastral de rede de água
           </p>
+          {form.simulacao ? (
+            <p className="mt-2 inline-block border border-[#d9bda6] bg-[#faf3ec] px-2.5 py-1 text-[11px] font-semibold tracking-[0.18em] text-[#8a6d4f] uppercase">
+              Simulação — registro fictício de teste
+            </p>
+          ) : null}
         </div>
       </div>
 
@@ -1903,6 +2902,8 @@ function FolhaOficial({
         <CelulaFolha icone="documento" rotulo="Nº matrícula / Nº SS" valor={form.matriculaSS} />
         <CelulaFolha icone="hash" rotulo="Nº SICAR" valor={form.numeroSicar} />
         <CelulaFolha icone="folha" rotulo="Folha nº" valor={form.folhaNumero} />
+        <CelulaFolha icone="documento" rotulo="Ordem de Serviço (OS)" valor={form.ordemServico} className="col-span-2" />
+        <CelulaFolha icone="local" rotulo="Referência" valor={form.referencia} className="col-span-2" />
       </div>
 
       <TituloFolha icone="mapa">Croqui da intervenção</TituloFolha>
@@ -1937,7 +2938,9 @@ function FolhaOficial({
             (lat {form.geoLat} · lon {form.geoLon}) — fonte:{" "}
             {form.geoFonte === "endereco"
               ? "busca pelo endereço (OpenStreetMap)"
-              : "coordenadas informadas (matrícula/sistema Embasa)"}
+              : form.geoFonte === "simulacao"
+                ? "coordenadas fictícias da simulação de teste"
+                : "coordenadas informadas (matrícula/sistema Embasa)"}
             {form.entorno ? "; via e edificações no traçado real (OpenStreetMap)." : "."}
           </>
         ) : (
@@ -1952,17 +2955,19 @@ function FolhaOficial({
             <table className="w-full border-collapse">
               <thead>
                 <tr>
-                  <th className={thCls}>Bloco</th>
+                  <th className={thCls}>Símbolo</th>
                   <th className={thCls}>Tipo de peça</th>
-                  <th className={thCls}>DN</th>
+                  <th className={thCls}>Descrição</th>
                 </tr>
               </thead>
               <tbody>
-                {(form.pecasLista.length ? legendaPecas(form.pecasLista) : [{ tipo: "LUVA", dn: "" }]).map((p, i) => (
+                {(form.pecasLista.length ? legendaPecas(form.pecasLista) : [{ tipo: "LUVA", dn: "", material: "" }]).map((p, i) => (
                   <tr key={i}>
-                    <td className={tdCls}><SimboloPeca tipo={p.tipo} tamanho={0.85} /></td>
-                    <td className={tdCls}>{p.tipo || "—"}</td>
-                    <td className={`${tdCls} font-mono`}>{p.dn || "—"}</td>
+                    <td className={tdCls}><SimboloPeca tipo={p.tipo} tamanho={0.9} /></td>
+                    <td className={`${tdCls} font-medium whitespace-nowrap`}>
+                      {simboloDaPeca(p.tipo).nome}{p.dn ? ` ${p.dn}` : ""}{p.material ? ` ${p.material}` : ""}
+                    </td>
+                    <td className={`${tdCls} normal-case`}>{simboloDaPeca(p.tipo).descricao}</td>
                   </tr>
                 ))}
               </tbody>
@@ -1990,6 +2995,38 @@ function FolhaOficial({
           {form.obsAdministrativo || "—"}
         </p>
       </div>
+
+      {num(form.amarracaoMeioFioM) > 0 || form.amarracaoPontoFixo.trim() || num(form.amarracaoDistanciaM) > 0 ? (
+        <>
+          <TituloFolha icone="regua">Amarrações a pontos fixos</TituloFolha>
+          <div className="overflow-x-auto border border-[#e6edf3]">
+            <table className="w-full border-collapse">
+              <thead>
+                <tr>
+                  <th className={thCls}>Amarração</th>
+                  <th className={thCls}>Distância</th>
+                </tr>
+              </thead>
+              <tbody>
+                {num(form.amarracaoMeioFioM) > 0 ? (
+                  <tr>
+                    <td className={tdCls}>Alinhamento predial / meio-fio</td>
+                    <td className={`${tdCls} font-mono`}>{fmt(num(form.amarracaoMeioFioM))} m</td>
+                  </tr>
+                ) : null}
+                {form.amarracaoPontoFixo.trim() || num(form.amarracaoDistanciaM) > 0 ? (
+                  <tr>
+                    <td className={tdCls}>{form.amarracaoPontoFixo || "Ponto fixo de referência"}</td>
+                    <td className={`${tdCls} font-mono`}>
+                      {num(form.amarracaoDistanciaM) > 0 ? `${fmt(num(form.amarracaoDistanciaM))} m` : "—"}
+                    </td>
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+        </>
+      ) : null}
 
       <TituloFolha icone="pontos">Pontos</TituloFolha>
       <div className="overflow-x-auto border border-[#e6edf3]">
@@ -2022,7 +3059,9 @@ function FolhaOficial({
         <table className="w-full min-w-[460px] border-collapse">
           <thead>
             <tr>
-              {["Peças", "Diâmetro", "Material", "Pavimento", "Referência"].map((h) => (
+              {["Peças", "Diâmetro", "Material", "Pavimento", "Referência",
+                ...(form.pecasLista.some((p) => p.prof.trim()) ? ["Prof. (m)"] : []),
+              ].map((h) => (
                 <th key={h} className={thCls}>{h}</th>
               ))}
             </tr>
@@ -2040,12 +3079,30 @@ function FolhaOficial({
                 <td className={tdCls}>{p.material || "—"}</td>
                 <td className={tdCls}>{p.pavimento || "—"}</td>
                 <td className={tdCls}>{p.referencia || "—"}</td>
+                {form.pecasLista.some((x) => x.prof.trim()) ? (
+                  <td className={`${tdCls} font-mono`}>{p.prof || "—"}</td>
+                ) : null}
               </tr>
             ))}
           </tbody>
         </table>
       </div>
 
+      {form.responsavelObra.trim() ? (
+        <div className="mt-8 flex flex-wrap items-end justify-between gap-4 border-t border-[#dbe7f1] pt-4">
+          <div>
+            <div className="text-[9.5px] font-medium tracking-[0.16em] text-[#93a5b5] uppercase">
+              Responsável pela obra / fiscalização
+            </div>
+            <div className="mt-6 border-t border-[#b9c9d6] pt-1.5 text-[13px] font-medium text-[#33424f] uppercase">
+              {form.responsavelObra}
+              {form.responsavelFuncao.trim() ? (
+                <span className="font-normal text-[#6b7c8c]"> · {form.responsavelFuncao}</span>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      ) : null}
       <div className="mt-8 flex flex-wrap justify-between gap-2 border-t border-[#dbe7f1] pt-3 text-[10.5px] tracking-[0.14em] text-[#93a5b5] uppercase">
         <span>Controle de atualização cadastral de rede de água · Geoprocessamento — UMBO</span>
         <span className="font-mono">
@@ -2059,18 +3116,12 @@ function FolhaOficial({
 // ---------------- Folha baixável (HTML A4 retrato) ----------------
 
 function simboloSvg(tipo: string): string {
-  const t = tipo.trim().toUpperCase();
-  const cor = "#5f7d95";
-  const abrir = `<svg width="34" height="22" viewBox="0 0 36 24" xmlns="http://www.w3.org/2000/svg">`;
-  if (t.startsWith("LUVA"))
-    return `${abrir}<path d="M15 3 A9 9 0 1 0 15 21" fill="none" stroke="${cor}" stroke-width="1.8"/><path d="M21 3 A9 9 0 1 1 21 21" fill="none" stroke="${cor}" stroke-width="1.8"/></svg>`;
-  if (t.startsWith("ADAPTADOR"))
-    return `${abrir}<line x1="1" y1="12" x2="35" y2="12" stroke="${cor}" stroke-width="1.6"/><rect x="12" y="8" width="12" height="8" fill="${cor}"/></svg>`;
-  if (t.startsWith("REDU"))
-    return `${abrir}<polygon points="8,3 8,21 28,12" fill="none" stroke="${cor}" stroke-width="1.8"/><line x1="1" y1="12" x2="8" y2="12" stroke="${cor}"/><line x1="28" y1="12" x2="35" y2="12" stroke="${cor}"/></svg>`;
-  if (t.startsWith("TÊ") || t.startsWith("TE"))
-    return `${abrir}<line x1="2" y1="9" x2="34" y2="9" stroke="${cor}" stroke-width="1.8"/><line x1="18" y1="9" x2="18" y2="20" stroke="${cor}" stroke-width="1.8"/><path d="M12 21 A6 4 0 0 1 24 21" fill="none" stroke="${cor}" stroke-width="1.5"/></svg>`;
-  return `${abrir}<line x1="1" y1="12" x2="35" y2="12" stroke="${cor}" stroke-width="2"/></svg>`;
+  const def = simboloDaPeca(tipo);
+  const caixa = caixaSimbolo(def);
+  const escala = Math.min(40 / (caixa.maxX - caixa.minX), 26 / (caixa.maxY - caixa.minY));
+  const cx = 22 - ((caixa.minX + caixa.maxX) / 2) * escala;
+  const cy = 15 + ((caixa.minY + caixa.maxY) / 2) * escala;
+  return `<svg width="44" height="30" viewBox="0 0 44 30" xmlns="http://www.w3.org/2000/svg"><path d="${caminhoSvgSimbolo(def, cx, cy, escala)}" fill="none" stroke="#5f7d95" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
 function htmlFolhaOficial(form: Form, svgCroqui: string): string {
@@ -2116,6 +3167,7 @@ footer { display: flex; justify-content: space-between; gap: 12px; border-top: 1
   <svg viewBox="0 0 150 14" width="132" height="12"><path d="M2 10 C 30 2, 55 14, 82 7 S 128 2, 148 8" fill="none" stroke="#a9c6dc" stroke-width="3" stroke-linecap="round"/></svg></div>
   <div><h1>Geoprocessamento — UMBO</h1><div class="sub">Controle de atualização cadastral de rede de água</div></div>
 </header>
+${form.simulacao ? `<div style="margin-top:14px;border:1px solid #d9bda6;background:#faf3ec;padding:8px 14px;font-size:11px;font-weight:600;letter-spacing:3px;text-transform:uppercase;color:#8a6d4f">Simulação — registro fictício de teste</div>` : ""}
 <div style="margin-top:18px;border:1px solid #dbe7f1;background:#f2f8fc;padding:10px 14px"><span style="font-size:10px;letter-spacing:3px;text-transform:uppercase;color:#93a5b5">Tipo de serviço realizado&nbsp;&nbsp;</span><strong style="font-size:16px;text-transform:uppercase;color:#33424f">${e(tipoEfetivo(form))}</strong></div>
 ${titulo("Identificação do cadastro")}
 <div class="grade">
@@ -2129,6 +3181,8 @@ ${celula("Nº croqui", form.numeroCroqui)}
 ${celula("Nº matrícula / Nº SS", form.matriculaSS)}
 ${celula("Nº SICAR", form.numeroSicar)}
 ${celula("Folha nº", form.folhaNumero)}
+${celula("Ordem de Serviço (OS)", form.ordemServico, 2)}
+${celula("Referência", form.referencia, 2)}
 </div>
 ${titulo("Croqui da intervenção")}
 <div class="croqui">${svgCroqui}</div>
@@ -2139,7 +3193,7 @@ ${titulo("Croqui da intervenção")}
   }</div>
 <div class="duas">
 <div>${titulo("Legenda — tipos de peça")}
-${tabela(["Bloco", "Tipo de peça", "DN"], legendaPecas(form.pecasLista).map((p) => [simboloSvg(p.tipo), e(p.tipo), e(p.dn)]))}
+${tabela(["Símbolo", "Tipo de peça", "Descrição"], legendaPecas(form.pecasLista).map((p) => [simboloSvg(p.tipo), e(`${simboloDaPeca(p.tipo).nome}${p.dn ? ` ${p.dn}` : ""}${p.material ? ` ${p.material}` : ""}`), e(simboloDaPeca(p.tipo).descricao)]))}
 </div>
 <div>${titulo("Observação")}
 <div class="obs">${e(form.observacoes || "—")}</div>
@@ -2147,6 +3201,22 @@ ${tabela(["Bloco", "Tipo de peça", "DN"], legendaPecas(form.pecasLista).map((p)
 </div>
 ${titulo("Observação do administrativo")}
 <div class="obs" style="min-height:0;justify-content:flex-start;text-align:left;text-transform:none">${e(form.obsAdministrativo || "—")}</div>
+${num(form.amarracaoMeioFioM) > 0 || form.amarracaoPontoFixo.trim() || num(form.amarracaoDistanciaM) > 0
+    ? `${titulo("Amarrações a pontos fixos")}${tabela(
+        ["Amarração", "Distância"],
+        [
+          ...(num(form.amarracaoMeioFioM) > 0
+            ? [["Alinhamento predial / meio-fio", `${fmt(num(form.amarracaoMeioFioM))} m`]]
+            : []),
+          ...(form.amarracaoPontoFixo.trim() || num(form.amarracaoDistanciaM) > 0
+            ? [[
+                e(form.amarracaoPontoFixo || "Ponto fixo de referência"),
+                num(form.amarracaoDistanciaM) > 0 ? `${fmt(num(form.amarracaoDistanciaM))} m` : "—",
+              ]]
+            : []),
+        ],
+      )}`
+    : ""}
 ${titulo("Pontos")}
 ${tabela(
     ["Nº peça", "Pontos", "Distância", "Coordenada", "Prof.", "Larg.", "Comp."],
@@ -2154,9 +3224,16 @@ ${tabela(
   )}
 ${titulo("Peças empregadas")}
 ${tabela(
-    ["Peças", "Diâmetro", "Material", "Pavimento", "Referência"],
-    form.pecasLista.map((p) => [`${simboloSvg(p.tipo)} ${e(p.tipo)}`, e(p.dn), e(p.material), e(p.pavimento), e(p.referencia)]),
+    ["Peças", "Diâmetro", "Material", "Pavimento", "Referência",
+      ...(form.pecasLista.some((p) => p.prof.trim()) ? ["Prof. (m)"] : [])],
+    form.pecasLista.map((p) => [
+      `${simboloSvg(p.tipo)} ${e(p.tipo)}`, e(p.dn), e(p.material), e(p.pavimento), e(p.referencia),
+      ...(form.pecasLista.some((x) => x.prof.trim()) ? [e(p.prof)] : []),
+    ]),
   )}
+${form.responsavelObra.trim()
+    ? `<div style="margin-top:26px;border-top:1px solid #dbe7f1;padding-top:14px"><div style="font-size:9px;letter-spacing:2px;text-transform:uppercase;color:#93a5b5">Responsável pela obra / fiscalização</div><div style="display:inline-block;margin-top:26px;border-top:1px solid #b9c9d6;padding-top:6px;font-size:13px;font-weight:600;text-transform:uppercase">${e(form.responsavelObra)}${form.responsavelFuncao.trim() ? ` <span style="font-weight:400;color:#6b7c8c">· ${e(form.responsavelFuncao)}</span>` : ""}</div></div>`
+    : ""}
 <footer><span>Controle de atualização cadastral de rede de água · Geoprocessamento — UMBO</span><span>${form.numeroSicar ? `SICAR ${e(form.numeroSicar)} · ` : ""}Folha ${e(form.folhaNumero || "—")} · ${e(form.escala || "SEM ESCALA")}</span></footer>
 </body></html>`;
 }

@@ -3,6 +3,11 @@ import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
 export const fichas = sqliteTable("fichas", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   protocolo: text("protocolo").notNull().default(""),
+  // Ordem de Serviço (OS) da demanda — coluna própria, usada na folha,
+  // na tabela de cadastros executados e na geração em lote.
+  ordemServico: text("ordem_servico").notNull().default(""),
+  // Referência do local (ponto de referência informado na demanda).
+  referencia: text("referencia").notNull().default(""),
   dataServico: text("data_servico").notNull().default(""),
   empreiteira: text("empreiteira").notNull().default(""),
   equipe: text("equipe").notNull().default(""),
@@ -57,6 +62,17 @@ export const fichas = sqliteTable("fichas", {
   utmN: real("utm_n").notNull().default(0),
   // JSON do entorno real (vias/edificações OSM já em UTM): {vias, edificacoes}
   entornoJson: text("entorno_json").notNull().default(""),
+  // Registro fictício do modo de simulação/teste (removível em bloco).
+  simulacao: integer("simulacao", { mode: "boolean" }).notNull().default(false),
+  // Amarrações a pontos fixos do logradouro (padrão clássico de cadastro):
+  // distância ao alinhamento predial/meio-fio e a um ponto fixo de
+  // referência (poste, esquina, canto de imóvel). 0/"" = não informado.
+  amarracaoMeioFioM: real("amarracao_meio_fio_m").notNull().default(0),
+  amarracaoPontoFixo: text("amarracao_ponto_fixo").notNull().default(""),
+  amarracaoDistanciaM: real("amarracao_distancia_m").notNull().default(0),
+  // Responsável pela obra/fiscalização (carimbo da folha).
+  responsavelObra: text("responsavel_obra").notNull().default(""),
+  responsavelFuncao: text("responsavel_funcao").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

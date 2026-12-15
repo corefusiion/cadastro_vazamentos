@@ -19,7 +19,7 @@ export interface Entorno {
   edificacoes: EdificacaoEntorno[];
 }
 
-export type GeoFonte = "" | "endereco" | "informada";
+export type GeoFonte = "" | "endereco" | "informada" | "simulacao";
 
 const A = 6378137.0; // semieixo maior GRS80
 const F = 1 / 298.257222101;

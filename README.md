@@ -66,3 +66,139 @@ Visual clean: cantos retos, bege, azul bebê bem fraquinho, linhas finas.
   em Salvador/Lauro de Freitas, filtros por serviço/bairro/período,
   contador, lista "sem localização" e estrutura pronta para sobrepor o
   perímetro oficial (GeoJSON/KML) quando disponibilizado.
+
+## Novidades desta rodada
+
+- **Dashboard** como primeira guia/tela inicial: totais (croquis, metros,
+  volume, georreferenciados × sem localização), gráficos de linhas
+  minimalistas (evolução por dia/semana/mês e por tipo de serviço),
+  rankings por bairro, DN/material, serviço e equipe, filtro de período
+  (7/30/90 dias/tudo), atalhos e cadastros recentes. Tudo calculado dos
+  registros reais salvos.
+- **Gerar em lote**: cole uma tabela de demandas (Excel/CSV) com ordem de
+  serviço, logradouro, número do imóvel, bairro, referência e serviço
+  executado (opcionais: matrícula, equipe, data, observação), confira a
+  prévia editável com validação por linha, ajuste os padrões técnicos
+  (DN/material/trecho…) e gere todas de uma vez — cada demanda é
+  georreferenciada pelo endereço, ganha croqui na via real, entra em
+  Cadastros executados e no Mapa da unidade, com progresso linha a linha,
+  relatório final (ok/atenção/erro) e download de tudo em `.zip`
+  (folhas A4 em HTML + DXFs no padrão Embasa + relatório).
+- **Ordem de Serviço (OS)** e **Referência** como colunas próprias: na
+  ficha, na folha gerada, no DXF e na tabela de cadastros executados.
+- **Símbolos técnicos padrão CAD** (`client/src/simbolos.ts`): geometria
+  real dos blocos do DWG oficial da Embasa (TE, TE_B, LUVA, REDUCAO,
+  REGISTRO, VALVULA, HIDRANTE, CAP, CRUZETA, CURVA_90_B, CURVA_45_B,
+  CURVA_22_F, DESCARGA, FERRULLE) usada na legenda da folha
+  (símbolo | tipo de peça com DN | descrição), no croqui e nos blocos do
+  DXF — o mesmo desenho nos três lugares.
+- **Amarrações a pontos fixos** (opcionais): distância ao alinhamento
+  predial/meio-fio e a um ponto fixo de referência (poste, esquina, canto
+  de imóvel), profundidade por peça e **responsável pela
+  obra/fiscalização** (nome e função) no carimbo da folha — omitidos da
+  folha quando vazios; também vão como texto no DXF.
+- **Modo de simulação/teste**: botão “Simular 50 croquis” no dashboard
+  gera 50 cadastros fictícios variados (Salvador e Lauro de Freitas),
+  marcados como SIMULAÇÃO, para validar dashboard/tabela/mapa populados;
+  “Limpar simulação” remove só eles.
+
+## Rodar fora do Muse (standalone)
+
+O sistema também roda de forma independente, sem o Space: front React
+compilado + servidor próprio em Bun servindo a API e o front, com banco
+SQL local (SQLite) no desenvolvimento e PostgreSQL (Supabase) quando
+apontado. A adaptação fica em `standalone/` e não altera o funcionamento
+do Space (diferenças documentadas ao final desta seção).
+
+### Pré-requisitos
+
+- [Bun](https://bun.sh) 1.1+ (runtime, instalador e bundler).
+- Para o banco na nuvem: uma conta/projeto no
+  [Supabase](https://supabase.com) (plano gratuito serve).
+
+### Clonar e rodar local (SQLite)
+
+```bash
+git clone https://github.com/corefusiion/cadastro_vazamentos.git
+cd cadastro_vazamentos/standalone
+bun install     # instala as dependências do standalone
+bun run build   # compila o front (CSS + JS) para standalone/public
+bun run migrate # cria as tabelas no SQLite local (dados.db)
+bun run start   # sobe o servidor em http://localhost:3000
+```
+
+Ou tudo de uma vez: `bun run dev` (build + servidor; a migração roda
+automaticamente na subida do servidor). A porta pode ser trocada com a
+variável `PORTA` (ex.: `PORTA=8080 bun run start`). Veja `.env.example`.
+
+### Subir no Supabase (PostgreSQL)
+
+1. Crie um projeto em https://supabase.com (anote a senha do banco).
+2. No painel do projeto: **Project Settings → Database → Connection
+   string → URI** e copie a connection string (a do *Session pooler* ou a
+   direta), trocando `[YOUR-PASSWORD]` pela senha do banco.
+3. Aponte o servidor para ela e rode a migração:
+
+```bash
+cd cadastro_vazamentos/standalone
+cp ../.env.example .env   # e preencha DATABASE_URL no .env, ou exporte:
+export DATABASE_URL="postgres://postgres.SEU-PROJETO:SUA-SENHA@aws-0-REGIAO.pooler.supabase.com:5432/postgres"
+bun run migrate   # cria fichas e geo_cache no Postgres do Supabase
+bun run build
+bun run start
+```
+
+A camada de banco (`standalone/src/db.ts`) é trocável só pela variável
+`DATABASE_URL`: vazio/`file:./dados.db` usa SQLite local; uma URI
+`postgres://...` usa PostgreSQL (Supabase). Os nomes de tabelas e colunas
+são os mesmos nos dois. O schema Postgres equivalente (Drizzle `pg-core`)
+está em `drizzle-pg/schema.ts`, com a migração inicial em
+`drizzle-pg/0001_schema_completo.sql` (também pode ser colada no SQL
+Editor do Supabase) e `drizzle-pg/drizzle.config.ts` para quem quiser
+gerar migrações com o drizzle-kit.
+
+> Segurança: a `DATABASE_URL` contém a senha do banco — nunca commite o
+> `.env` (já está no `.gitignore`). Se o servidor for exposto na internet,
+> coloque-o atrás de autenticação/reverse proxy: a API standalone não tem
+> login próprio nesta versão.
+
+### Estrutura de pastas
+
+```
+client/            Front React (o mesmo do Space)
+  src/App.tsx        Guias: Dashboard, Folha e croqui, Dados, Gerar em
+                     lote, Cadastros executados, Mapa da unidade
+  src/dashboard.tsx  Dashboard de produção (gráficos SVG próprios)
+  src/croqui.tsx     Croqui técnico (esquemático e na via real)
+  src/simbolos.ts    Símbolos CAD reais dos blocos da Embasa
+  src/dxf.ts         Exportação DXF no padrão Embasa
+  src/geo.ts         UTM SIRGAS2000, entorno real, trecho da rede
+  src/lote.ts        Interpretação da tabela colada/CSV do lote
+  src/zip.ts         Gerador de .zip no cliente (download do lote)
+  src/simulacao.ts   Gerador dos 50 croquis fictícios de teste
+server/            Ações e schema do Space (Muse)
+drizzle/           Migrações SQLite do Space
+drizzle-pg/        Schema/migração PostgreSQL equivalentes (Supabase)
+standalone/        Versão independente (fora do Muse)
+  src/server.ts      Servidor Bun: front estático + POST /actions
+  src/actions.ts     Mesmas ações/contratos do Space, sobre db.ts
+  src/db.ts          Banco trocável: SQLite local ou Postgres/Supabase
+  src/migrate.ts     Aplica o schema no banco configurado
+  src/shims/         Substitutos dos módulos do SDK do Space
+  schema-sqlite.sql / schema-postgres.sql
+  build-front.mjs    Compila o front para standalone/public
+docs/              Padrão Embasa (análise do DWG) e modelo oficial
+```
+
+### Diferenças do standalone para o Space
+
+- **Mapa da unidade**: no Space usa o mapa base da plataforma; no
+  standalone, um shim desenha os pontos de forma esquemática
+  (proporcional a lat/lon, clique seleciona, duplo clique abre no
+  OpenStreetMap). Para ruas de verdade, troque `standalone/src/shims/map.tsx`
+  por Leaflet/MapLibre mantendo as mesmas props.
+- **Limites dos inputs**: no Space são injetados no HTML por macro; no
+  standalone a validação continua no servidor (zod), que é a fonte da
+  verdade.
+- O restante — folha, croqui, símbolos, DXF, lote, dashboard, simulação,
+  georreferenciamento OpenStreetMap — é o mesmo código nos dois.

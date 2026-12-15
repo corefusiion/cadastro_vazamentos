@@ -4,3 +4,8 @@ app.db*
 audits/
 client/dist/
 client/dist-cvm/
+standalone/node_modules/
+standalone/public/
+standalone/.tmp/
+standalone/dados.db*
+.env

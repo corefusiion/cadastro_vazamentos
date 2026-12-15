@@ -11,6 +11,7 @@
 
 import { useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { caminhoAoLongoVia, larguraVia, trechoRede, type Entorno } from "./geo";
+import { caixaSimbolo, caminhoSvgSimbolo, simboloDaPeca } from "./simbolos";
 
 export type LadoRua = "norte" | "centro" | "sul";
 
@@ -72,73 +73,37 @@ export function parseRedesExistentes(texto: string): string[] {
     .slice(0, 5);
 }
 
-/** Símbolo (bloco) de uma peça, como na legenda do modelo. Caixa 36×24. */
+/**
+ * Símbolo técnico padrão CAD da peça, desenhado com a geometria real do
+ * bloco do DWG da Embasa (ver simbolos.ts) — o mesmo desenho da legenda
+ * do modelo oficial, em linhas finas e cor discreta. Caixa 44×30.
+ */
 export function SimboloPeca({ tipo, tamanho = 1 }: { tipo: string; tamanho?: number }) {
-  const t = tipo.trim().toUpperCase();
-  const w = 36 * tamanho;
-  const h = 24 * tamanho;
-  const comum = {
-    width: w,
-    height: h,
-    viewBox: "0 0 36 24",
-    "aria-hidden": true as const,
-    className: "inline-block shrink-0",
-  };
-  if (t.startsWith("LUVA")) {
-    return (
-      <svg {...comum}>
-        <path d="M15 3 A9 9 0 1 0 15 21" fill="none" stroke={AZUL} strokeWidth="1.8" />
-        <path d="M21 3 A9 9 0 1 1 21 21" fill="none" stroke={AZUL} strokeWidth="1.8" />
-      </svg>
-    );
-  }
-  if (t.startsWith("ADAPTADOR")) {
-    return (
-      <svg {...comum}>
-        <line x1="1" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="1.6" />
-        <rect x="12" y="8" width="12" height="8" fill={AZUL} />
-      </svg>
-    );
-  }
-  if (t.startsWith("REDU")) {
-    return (
-      <svg {...comum}>
-        <line x1="1" y1="12" x2="8" y2="12" stroke={AZUL} strokeWidth="1.4" />
-        <polygon points="8,3 8,21 28,12" fill="none" stroke={AZUL} strokeWidth="1.8" />
-        <line x1="28" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="1.4" />
-      </svg>
-    );
-  }
-  if (t.startsWith("TÊ") || t.startsWith("TE")) {
-    return (
-      <svg {...comum}>
-        <line x1="2" y1="9" x2="34" y2="9" stroke={AZUL} strokeWidth="1.8" />
-        <line x1="18" y1="9" x2="18" y2="20" stroke={AZUL} strokeWidth="1.8" />
-        <path d="M12 21 A6 4 0 0 1 24 21" fill="none" stroke={AZUL} strokeWidth="1.5" />
-        <path d="M4 4 A5 5 0 0 1 4 14" fill="none" stroke={AZUL} strokeWidth="1.4" />
-        <path d="M32 4 A5 5 0 0 0 32 14" fill="none" stroke={AZUL} strokeWidth="1.4" />
-      </svg>
-    );
-  }
-  if (t.startsWith("TUBO")) {
-    return (
-      <svg {...comum}>
-        <line x1="1" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="2" />
-      </svg>
-    );
-  }
-  if (t.startsWith("REGISTRO") || t.startsWith("VÁLVULA") || t.startsWith("VALVULA")) {
-    return (
-      <svg {...comum}>
-        <circle cx="18" cy="12" r="8" fill="#fff" stroke={AZUL} strokeWidth="1.6" />
-        <path d="M12 7 L24 17 L24 7 L12 17 Z" fill="none" stroke={AZUL} strokeWidth="1.2" />
-      </svg>
-    );
-  }
+  const def = simboloDaPeca(tipo);
+  const caixa = caixaSimbolo(def);
+  const largura = caixa.maxX - caixa.minX;
+  const altura = caixa.maxY - caixa.minY;
+  const escala = Math.min(40 / largura, 26 / altura);
+  const cx = 22 - ((caixa.minX + caixa.maxX) / 2) * escala;
+  const cy = 15 + ((caixa.minY + caixa.maxY) / 2) * escala;
   return (
-    <svg {...comum}>
-      <circle cx="18" cy="12" r="6" fill="#fff" stroke={AZUL} strokeWidth="1.6" />
-      <circle cx="18" cy="12" r="1.8" fill={AZUL} />
+    <svg
+      width={44 * tamanho}
+      height={30 * tamanho}
+      viewBox="0 0 44 30"
+      aria-hidden="true"
+      className="inline-block shrink-0"
+      role="img"
+    >
+      <title>{`${def.nome} — ${def.descricao}`}</title>
+      <path
+        d={caminhoSvgSimbolo(def, cx, cy, escala)}
+        fill="none"
+        stroke={AZUL}
+        strokeWidth="1.5"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
     </svg>
   );
 }
@@ -328,8 +293,8 @@ function CroquiGeo({ d }: { d: CroquiData }) {
         const pos = caminhoAoLongoVia(geo, m, m, trecho.lateral)[0] as [number, number];
         const [x, y] = px(pos);
         return (
-          <g key={`${tipo}-${i}`} transform={`translate(${x} ${y}) rotate(${angSvg}) translate(-15 -10) scale(0.85)`}>
-            <rect x="-2" y="-2" width="40" height="28" fill="#ffffff" opacity="0.85" />
+          <g key={`${tipo}-${i}`} transform={`translate(${x} ${y}) rotate(${angSvg}) translate(-19 -13) scale(0.85)`}>
+            <rect x="-2" y="-2" width="48" height="34" fill="#ffffff" opacity="0.85" />
             <SimboloPeca tipo={tipo} />
           </g>
         );
@@ -339,7 +304,7 @@ function CroquiGeo({ d }: { d: CroquiData }) {
         ? (() => {
             const [x, y] = px(aoLongo(trecho.a, -7, 0));
             return (
-              <g transform={`translate(${x - 18} ${y - 12})`}>
+              <g transform={`translate(${x - 22} ${y - 15})`}>
                 <SimboloPeca tipo="REGISTRO" />
               </g>
             );
@@ -554,8 +519,8 @@ export function Croqui({ d }: { d: CroquiData }) {
               ? leakX
               : trechoIni + 18 + (i * (trechoFim - trechoIni - 36)) / (pecas.length - 1);
           return (
-            <g key={`${tipo}-${i}`} transform={`translate(${x - 15} ${redeY - 10}) scale(0.85)`}>
-              <rect x="-2" y="-2" width="40" height="28" fill="#ffffff" opacity="0.85" />
+            <g key={`${tipo}-${i}`} transform={`translate(${x - 19} ${redeY - 13}) scale(0.85)`}>
+              <rect x="-2" y="-2" width="48" height="34" fill="#ffffff" opacity="0.85" />
               <SimboloPeca tipo={tipo} />
             </g>
           );
@@ -563,7 +528,7 @@ export function Croqui({ d }: { d: CroquiData }) {
 
         {/* Registro / ramal próximos */}
         {d.temRegistro ? (
-          <g transform={`translate(${Math.max(190, trechoIni - 70)} ${redeY - 12})`}>
+          <g transform={`translate(${Math.max(190, trechoIni - 74)} ${redeY - 15})`}>
             <SimboloPeca tipo="REGISTRO" />
           </g>
         ) : null}

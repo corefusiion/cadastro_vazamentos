@@ -8,6 +8,7 @@ const pecaSchema = z.object({
   material: z.string().trim().max(40).default(""),
   pavimento: z.string().trim().max(40).default(""),
   referencia: z.string().trim().max(80).default(""),
+  prof: z.string().trim().max(20).default(""),
 });
 
 const pontoSchema = z.object({
@@ -22,6 +23,8 @@ const pontoSchema = z.object({
 
 const fichaFields = {
   protocolo: z.string().trim().max(60).default(""),
+  ordemServico: z.string().trim().max(60).default(""),
+  referencia: z.string().trim().max(200).default(""),
   dataServico: z.string().trim().max(10).default(""),
   empreiteira: z.string().trim().max(120).default(""),
   equipe: z.string().trim().max(80).default(""),
@@ -62,17 +65,25 @@ const fichaFields = {
   pontos: z.array(pontoSchema).max(40).default([]),
   tipoServico: z.string().trim().max(120).default("Correção de vazamento"),
   obsAdministrativo: z.string().trim().max(2000).default(""),
-  geoFonte: z.enum(["", "endereco", "informada"]).default(""),
+  geoFonte: z.enum(["", "endereco", "informada", "simulacao"]).default(""),
   geoLat: z.number().min(-90).max(90).default(0),
   geoLon: z.number().min(-180).max(180).default(0),
   utmE: z.number().min(0).max(1000000).default(0),
   utmN: z.number().min(0).max(10000000).default(0),
   entornoJson: z.string().max(600000).default(""),
+  simulacao: z.boolean().default(false),
+  amarracaoMeioFioM: z.number().min(0).max(1000).default(0),
+  amarracaoPontoFixo: z.string().trim().max(160).default(""),
+  amarracaoDistanciaM: z.number().min(0).max(10000).default(0),
+  responsavelObra: z.string().trim().max(120).default(""),
+  responsavelFuncao: z.string().trim().max(80).default(""),
 };
 
 const fichaOut = z.object({
   id: z.number(),
   protocolo: z.string(),
+  ordemServico: z.string(),
+  referencia: z.string(),
   dataServico: z.string(),
   empreiteira: z.string(),
   equipe: z.string(),
@@ -118,6 +129,12 @@ const fichaOut = z.object({
   utmE: z.number(),
   utmN: z.number(),
   entornoJson: z.string(),
+  simulacao: z.boolean(),
+  amarracaoMeioFioM: z.number(),
+  amarracaoPontoFixo: z.string(),
+  amarracaoDistanciaM: z.number(),
+  responsavelObra: z.string(),
+  responsavelFuncao: z.string(),
   updatedAt: z.string(),
 });
 
@@ -137,6 +154,8 @@ function toOut(row: FichaRow): z.infer<typeof fichaOut> {
   return {
     id: row.id,
     protocolo: row.protocolo,
+    ordemServico: row.ordemServico,
+    referencia: row.referencia,
     dataServico: row.dataServico,
     empreiteira: row.empreiteira,
     equipe: row.equipe,
@@ -182,6 +201,12 @@ function toOut(row: FichaRow): z.infer<typeof fichaOut> {
     utmE: row.utmE,
     utmN: row.utmN,
     entornoJson: row.entornoJson,
+    simulacao: row.simulacao,
+    amarracaoMeioFioM: row.amarracaoMeioFioM,
+    amarracaoPontoFixo: row.amarracaoPontoFixo,
+    amarracaoDistanciaM: row.amarracaoDistanciaM,
+    responsavelObra: row.responsavelObra,
+    responsavelFuncao: row.responsavelFuncao,
     updatedAt: row.updatedAt.toISOString(),
   };
 }

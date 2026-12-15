@@ -29,6 +29,20 @@
       "when": 1797349387645,
       "tag": "0004_georreferenciamento_tipo_servico_obs_administrativo",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "6",
+      "when": 1797350234928,
+      "tag": "0005_ordem_de_servico_e_referencia",
+      "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "6",
+      "when": 1797350234928,
+      "tag": "0006_simulacao_amarracoes_responsavel_obra",
+      "breakpoints": true
     }
   ]
 }

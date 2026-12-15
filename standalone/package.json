@@ -1,0 +1,30 @@
+{
+  "name": "cadastro-vazamentos-standalone",
+  "private": true,
+  "type": "module",
+  "description": "Vers\u00e3o standalone do Cadastro de Corre\u00e7\u00e3o de Vazamento (front React + servidor Bun + SQLite local ou PostgreSQL/Supabase via DATABASE_URL).",
+  "scripts": {
+    "install:all": "bun install",
+    "migrate": "bun run src/migrate.ts",
+    "build:css": "mkdir -p public/assets .tmp && sed '/tailwindcss-safe-area/d' ../client/src/theme.css > .tmp/theme-base.css && sed 's|@import \"../client/src/theme.css\";|@import \"./theme-base.css\";|' theme-standalone.css > .tmp/theme.css && ./node_modules/.bin/tailwindcss -i .tmp/theme.css -o public/assets/theme.css --minify",
+    "build:front": "bun run build-front.mjs",
+    "build": "bun run build:css && bun run build:front",
+    "start": "bun run src/server.ts",
+    "dev": "bun run build && bun run src/server.ts"
+  },
+  "dependencies": {
+    "@tanstack/react-query": "^5.100.10",
+    "postgres": "^3.4.7",
+    "react": "^19.2.5",
+    "react-dom": "^19.2.5",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@tailwindcss/cli": "^4.1.13",
+    "@types/bun": "^1.4.2",
+    "@types/react": "^19.2.14",
+    "@types/react-dom": "^19.2.3",
+    "tailwindcss": "^4.1.13",
+    "typescript": "^5.6.3"
+  }
+}

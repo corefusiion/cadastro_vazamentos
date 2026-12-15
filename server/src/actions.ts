@@ -1,4 +1,4 @@
-import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
+import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 
@@ -60,6 +60,14 @@ const fichaFields = {
   redesExistentes: z.string().trim().max(300).default(""),
   pecasLista: z.array(pecaSchema).max(40).default([]),
   pontos: z.array(pontoSchema).max(40).default([]),
+  tipoServico: z.string().trim().max(120).default("Correção de vazamento"),
+  obsAdministrativo: z.string().trim().max(2000).default(""),
+  geoFonte: z.enum(["", "endereco", "informada"]).default(""),
+  geoLat: z.number().min(-90).max(90).default(0),
+  geoLon: z.number().min(-180).max(180).default(0),
+  utmE: z.number().min(0).max(1000000).default(0),
+  utmN: z.number().min(0).max(10000000).default(0),
+  entornoJson: z.string().max(600000).default(""),
 };
 
 const fichaOut = z.object({
@@ -102,6 +110,14 @@ const fichaOut = z.object({
   redesExistentes: z.string(),
   pecasLista: z.array(pecaSchema),
   pontos: z.array(pontoSchema),
+  tipoServico: z.string(),
+  obsAdministrativo: z.string(),
+  geoFonte: z.string(),
+  geoLat: z.number(),
+  geoLon: z.number(),
+  utmE: z.number(),
+  utmN: z.number(),
+  entornoJson: z.string(),
   updatedAt: z.string(),
 });
 
@@ -158,8 +174,140 @@ function toOut(row: FichaRow): z.infer<typeof fichaOut> {
     redesExistentes: row.redesExistentes,
     pecasLista: parseLista(row.pecasLista, pecaSchema),
     pontos: parseLista(row.pontos, pontoSchema),
+    tipoServico: row.tipoServico,
+    obsAdministrativo: row.obsAdministrativo,
+    geoFonte: row.geoFonte,
+    geoLat: row.geoLat,
+    geoLon: row.geoLon,
+    utmE: row.utmE,
+    utmN: row.utmN,
+    entornoJson: row.entornoJson,
     updatedAt: row.updatedAt.toISOString(),
   };
+}
+
+// ---------- Georreferenciamento (OpenStreetMap: Nominatim + Overpass) ----------
+// Política de uso do Nominatim: identificação da aplicação no User-Agent e
+// no máximo 1 requisição/segundo — espaçamos as chamadas e cacheamos tudo
+// na tabela geo_cache para não repetir consultas.
+
+const OSM_UA = "cadastro-vazamentos-embasa/1.0 (prototipo empreiteira; cadastro de rede de agua)";
+const CACHE_MAX_MS = 30 * 24 * 60 * 60 * 1000;
+
+let ultimaChamadaNominatim = 0;
+async function espacarNominatim(): Promise<void> {
+  const espera = ultimaChamadaNominatim + 1100 - Date.now();
+  if (espera > 0) await new Promise((r) => setTimeout(r, espera));
+  ultimaChamadaNominatim = Date.now();
+}
+
+async function cacheLer(ctx: Ctx, chave: string): Promise<string | null> {
+  const db = ctx.db<typeof schema>();
+  const rows = await db.select().from(schema.geoCache).where(eq(schema.geoCache.chave, chave)).limit(1);
+  const row = rows[0];
+  if (!row) return null;
+  if (Date.now() - row.createdAt.getTime() > CACHE_MAX_MS) return null;
+  return row.payload;
+}
+
+async function cacheGravar(ctx: Ctx, chave: string, payload: string): Promise<void> {
+  const db = ctx.db<typeof schema>();
+  const agora = new Date();
+  const existente = await db
+    .select({ id: schema.geoCache.id })
+    .from(schema.geoCache)
+    .where(eq(schema.geoCache.chave, chave))
+    .limit(1);
+  if (existente[0]) {
+    await db
+      .update(schema.geoCache)
+      .set({ payload, createdAt: agora })
+      .where(eq(schema.geoCache.id, existente[0].id));
+  } else {
+    await db.insert(schema.geoCache).values({ chave, payload, createdAt: agora });
+  }
+}
+
+const ABREVIACOES: [RegExp, string][] = [
+  [/\bMons\.?/gi, "Monsenhor"],
+  [/\bR\.?(?=\s)/gi, "Rua"],
+  [/\bAv\.?(?=\s)/gi, "Avenida"],
+  [/\bDr\.?(?=\s)/gi, "Doutor"],
+  [/\bDra\.?(?=\s)/gi, "Doutora"],
+  [/\bPe\.?(?=\s)/gi, "Padre"],
+  [/\bProf\.?(?=\s)/gi, "Professor"],
+  [/\bEng\.?(?=\s)/gi, "Engenheiro"],
+  [/\bCel\.?(?=\s)/gi, "Coronel"],
+  [/\bGen\.?(?=\s)/gi, "General"],
+  [/\bPres\.?(?=\s)/gi, "Presidente"],
+  [/\bSta\.?(?=\s)/gi, "Santa"],
+  [/\bSto\.?(?=\s)/gi, "Santo"],
+];
+
+function expandirAbreviacoes(texto: string): string {
+  let t = texto;
+  for (const [re, sub] of ABREVIACOES) t = t.replace(re, sub);
+  return t;
+}
+
+interface ResultadoGeo {
+  lat: number;
+  lon: number;
+  displayName: string;
+}
+
+async function consultarNominatim(ctx: Ctx, consulta: string): Promise<ResultadoGeo | null> {
+  const chave = `nominatim:${consulta.toLowerCase()}`;
+  const emCache = await cacheLer(ctx, chave);
+  if (emCache !== null) {
+    return emCache ? (JSON.parse(emCache) as ResultadoGeo) : null;
+  }
+  await espacarNominatim();
+  const url =
+    "https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=br&q=" +
+    encodeURIComponent(consulta);
+  const resp = await fetch(url, { headers: { "User-Agent": OSM_UA, Accept: "application/json" } });
+  if (!resp.ok) throw new Error(`Nominatim respondeu ${resp.status}`);
+  const dados = (await resp.json()) as { lat?: string; lon?: string; display_name?: string }[];
+  const primeiro = Array.isArray(dados) ? dados[0] : undefined;
+  const resultado: ResultadoGeo | null =
+    primeiro && primeiro.lat && primeiro.lon
+      ? { lat: Number(primeiro.lat), lon: Number(primeiro.lon), displayName: primeiro.display_name ?? "" }
+      : null;
+  await cacheGravar(ctx, chave, resultado ? JSON.stringify(resultado) : "");
+  return resultado;
+}
+
+const viaSchema = z.object({
+  nome: z.string(),
+  tipo: z.string(),
+  pontos: z.array(z.tuple([z.number(), z.number()])),
+});
+const edificacaoSchema = z.object({
+  pontos: z.array(z.tuple([z.number(), z.number()])),
+});
+
+interface ElementoOverpass {
+  type?: string;
+  tags?: Record<string, string>;
+  geometry?: { lat: number; lon: number }[];
+}
+
+function simplificar(pontos: [number, number][], minGraus: number, maxPontos: number): [number, number][] {
+  if (pontos.length <= 2) return pontos;
+  const saida: [number, number][] = [pontos[0] as [number, number]];
+  for (let i = 1; i < pontos.length - 1; i++) {
+    const p = pontos[i] as [number, number];
+    const ultimo = saida[saida.length - 1] as [number, number];
+    if (Math.abs(p[0] - ultimo[0]) + Math.abs(p[1] - ultimo[1]) >= minGraus) saida.push(p);
+  }
+  saida.push(pontos[pontos.length - 1] as [number, number]);
+  if (saida.length <= maxPontos) return saida;
+  const passo = Math.ceil(saida.length / maxPontos);
+  const reduzido = saida.filter((_, i) => i % passo === 0);
+  const fim = saida[saida.length - 1] as [number, number];
+  if (reduzido[reduzido.length - 1] !== fim) reduzido.push(fim);
+  return reduzido;
 }
 
 export const Actions = {
@@ -209,6 +357,141 @@ export const Actions = {
       if (!row) throw new Error("Não foi possível salvar a ficha.");
       ctx.invalidateQueries();
       return { ficha: toOut(row) };
+    },
+  }),
+
+  geocodificarEndereco: defineAction({
+    description:
+      "Geocodifica um endereço (logradouro, número, bairro, município) no OpenStreetMap/Nominatim e devolve latitude/longitude.",
+    request: z.object({
+      logradouro: z.string().trim().min(1).max(160),
+      numeroRef: z.string().trim().max(40).default(""),
+      bairro: z.string().trim().max(80).default(""),
+      municipio: z.string().trim().max(80).default("Salvador/BA"),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      erro: z.string(),
+      lat: z.number(),
+      lon: z.number(),
+      displayName: z.string(),
+      consulta: z.string(),
+    }),
+    async handler(ctx, args) {
+      const rua = expandirAbreviacoes(args.logradouro);
+      const cidade = args.municipio.replace("/", ", ");
+      const tentativas = [
+        [rua, args.numeroRef, args.bairro, cidade, "Brasil"].filter(Boolean).join(", "),
+        [rua, args.bairro, cidade, "Brasil"].filter(Boolean).join(", "),
+        [rua, cidade, "Brasil"].filter(Boolean).join(", "),
+      ];
+      try {
+        for (const consulta of tentativas) {
+          const r = await consultarNominatim(ctx, consulta);
+          if (r) {
+            return { ok: true, erro: "", lat: r.lat, lon: r.lon, displayName: r.displayName, consulta };
+          }
+        }
+        return {
+          ok: false,
+          erro: "Endereço não encontrado no OpenStreetMap. Confira logradouro/bairro ou informe as coordenadas manualmente.",
+          lat: 0,
+          lon: 0,
+          displayName: "",
+          consulta: tentativas[0] ?? "",
+        };
+      } catch {
+        return {
+          ok: false,
+          erro: "Não foi possível consultar o OpenStreetMap agora (rede/serviço indisponível). O croqui esquemático continua disponível.",
+          lat: 0,
+          lon: 0,
+          displayName: "",
+          consulta: tentativas[0] ?? "",
+        };
+      }
+    },
+  }),
+
+  buscarEntorno: defineAction({
+    description:
+      "Busca a geometria real do entorno (vias e edificações do OpenStreetMap via Overpass) num raio em torno de latitude/longitude.",
+    request: z.object({
+      lat: z.number().min(-90).max(90),
+      lon: z.number().min(-180).max(180),
+      raioM: z.number().int().min(40).max(300).default(120),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      erro: z.string(),
+      vias: z.array(viaSchema),
+      edificacoes: z.array(edificacaoSchema),
+    }),
+    async handler(ctx, args) {
+      const chave = `overpass:${args.lat.toFixed(5)},${args.lon.toFixed(5)},${args.raioM}`;
+      try {
+        const emCache = await cacheLer(ctx, chave);
+        if (emCache) {
+          const parsed = JSON.parse(emCache) as {
+            vias: z.infer<typeof viaSchema>[];
+            edificacoes: z.infer<typeof edificacaoSchema>[];
+          };
+          return { ok: true, erro: "", vias: parsed.vias, edificacoes: parsed.edificacoes };
+        }
+        const consulta =
+          `[out:json][timeout:25];` +
+          `(way["highway"](around:${args.raioM},${args.lat},${args.lon});` +
+          `way["building"](around:${args.raioM},${args.lat},${args.lon}););out geom 400;`;
+        // O Overpass principal às vezes responde 502/504 sob carga e os
+        // espelhos podem devolver XML de erro com HTTP 200 — por isso
+        // validamos o JSON e tentamos o próximo endpoint/repetição.
+        let dados: { elements?: ElementoOverpass[] } | null = null;
+        const endpoints = [
+          "https://overpass-api.de/api/interpreter",
+          "https://overpass-api.de/api/interpreter",
+          "https://overpass.kumi.systems/api/interpreter",
+        ];
+        for (let i = 0; i < endpoints.length && !dados; i++) {
+          if (i > 0) await new Promise((r) => setTimeout(r, 2500));
+          try {
+            const tentativa = await fetch(`${endpoints[i]}?data=${encodeURIComponent(consulta)}`, {
+              headers: { "User-Agent": OSM_UA, Accept: "application/json" },
+            });
+            if (!tentativa.ok) continue;
+            const json = (await tentativa.json()) as { elements?: ElementoOverpass[] };
+            if (Array.isArray(json.elements)) dados = json;
+          } catch {
+            // tenta o próximo endpoint
+          }
+        }
+        if (!dados) throw new Error("Overpass indisponível no momento");
+        const vias: z.infer<typeof viaSchema>[] = [];
+        const edificacoes: z.infer<typeof edificacaoSchema>[] = [];
+        for (const el of dados.elements ?? []) {
+          if (!el.geometry || el.geometry.length < 2) continue;
+          const pontosBrutos = el.geometry.map((g) => [g.lat, g.lon] as [number, number]);
+          if (el.tags?.highway) {
+            if (vias.length >= 80) continue;
+            vias.push({
+              nome: el.tags.name ?? "",
+              tipo: el.tags.highway,
+              pontos: simplificar(pontosBrutos, 0.000012, 80),
+            });
+          } else if (el.tags?.building) {
+            if (edificacoes.length >= 160) continue;
+            edificacoes.push({ pontos: simplificar(pontosBrutos, 0.000008, 40) });
+          }
+        }
+        await cacheGravar(ctx, chave, JSON.stringify({ vias, edificacoes }));
+        return { ok: true, erro: "", vias, edificacoes };
+      } catch {
+        return {
+          ok: false,
+          erro: "Não foi possível buscar o entorno real agora (Overpass indisponível). O croqui esquemático continua disponível.",
+          vias: [],
+          edificacoes: [],
+        };
+      }
     },
   }),
 

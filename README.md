@@ -35,3 +35,34 @@ O exemplo pré-preenchido usa os dados da folha enviada pela empresa
 - `docs/modelo-embasa/` — referência do modelo oficial enviado.
 
 Visual clean: cantos retos, bege, azul bebê bem fraquinho, linhas finas.
+
+## Exportar DXF no padrão Embasa + georreferenciamento
+
+- **Exportar DXF** (`client/src/dxf.ts`): gera DXF ASCII R2000 (AC1015)
+  com código próprio, validado relendo a estrutura antes do download.
+  Layers/cores ACI, blocos de peças com atributos MATCHKEY/NUMERO e
+  estilos ROMANS/EMBASA/ARIAL extraídos do DWG oficial da folha 150460
+  (análise em `docs/padrao-embasa-dxf.md`). Nome do arquivo no padrão do
+  modelo: `{SICAR}_{matricula}_{zona}_RU_{logradouro}_{numero}_{BAIRRO}.dxf`.
+  No AutoCAD: abrir e salvar como DWG.
+- **Georreferenciamento** (`client/src/geo.ts` + ações no servidor):
+  busca pelo endereço (OpenStreetMap/Nominatim, com cache e
+  espaçamento conforme a política de uso) ou coordenadas informadas
+  (UTM E/N ou lat/lon, ex.: da matrícula no sistema da Embasa). O
+  entorno real (vias/edificações via Overpass, raio de 120 m) faz o
+  croqui seguir o traçado verdadeiro da rua; a rede acompanha a curva
+  da via e o ponto pode ser ajustado arrastando o marcador. Com
+  georreferenciamento, o DXF sai em UTM SIRGAS2000 (fuso 24S) e
+  converge com a base GIS da Embasa; sem, em coordenadas locais (m).
+- **Tipo de serviço realizado** (correção de vazamento, extensão,
+  substituição, ligação nova, remanejamento, registro/válvula, outro)
+  em destaque na folha, nos resumos/controle e como texto no DXF.
+- **Observação do administrativo**: campo livre separado da observação
+  técnica; seção própria na folha e layer `TP_TEXTO_OBSERVAÇÕES` no DXF.
+- **Cadastros executados**: tabela (matrícula, bairro, logradouro,
+  referência, serviço, data, equipe, SICAR/folha) com busca, ordenação
+  por data e botão Abrir com a ficha completa e suas ações.
+- **Mapa da unidade**: intervenções georreferenciadas (pontos + trechos)
+  em Salvador/Lauro de Freitas, filtros por serviço/bairro/período,
+  contador, lista "sem localização" e estrutura pronta para sobrepor o
+  perímetro oficial (GeoJSON/KML) quando disponibilizado.

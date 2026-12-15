@@ -3,14 +3,26 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 import { api, type ApiResponse } from "./api";
+import { MapViewer } from "@hatch/space-sdk/map";
 import { Croqui, SimboloPeca, fmt, type CroquiData, type LadoRua } from "./croqui";
+import {
+  entornoParaUtm,
+  fmtCoord,
+  latLonParaUtm,
+  parseEntorno,
+  trechoRede,
+  utmParaLatLon,
+  type Entorno,
+  type GeoFonte,
+} from "./geo";
+import { gerarDxf, nomeArquivoDxf, validarDxf, type FichaDxf } from "./dxf";
 import logoEmbasa from "./assets/logo-embasa.jpg";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Ficha = ApiResponse<typeof api, "listFichas">["fichas"][number];
 type Status = Ficha["status"];
-type Aba = "ficha" | "dados" | "registros";
+type Aba = "ficha" | "dados" | "registros" | "mapa";
 type Peca = Ficha["pecasLista"][number];
 type Ponto = Ficha["pontos"][number];
 
@@ -53,7 +65,36 @@ interface Form {
   redesExistentes: string;
   pecasLista: Peca[];
   pontos: Ponto[];
+  tipoServico: string;
+  tipoServicoOutro: string;
+  obsAdministrativo: string;
+  geoFonte: GeoFonte;
+  geoLat: string;
+  geoLon: string;
+  utmE: string;
+  utmN: string;
+  entorno: Entorno | null;
 }
+
+const TIPOS_SERVICO = [
+  "Correção de vazamento",
+  "Extensão de rede",
+  "Substituição de rede",
+  "Ligação nova",
+  "Remanejamento de rede",
+  "Instalação de registro/válvula",
+  "Outro",
+];
+
+const tipoEfetivo = (form: Form): string =>
+  form.tipoServico === "Outro"
+    ? form.tipoServicoOutro.trim() || "Outro"
+    : form.tipoServico;
+
+// Perímetro oficial da área de atendimento da unidade (Salvador/Lauro de
+// Freitas): estrutura pronta para sobrepor ao Mapa da unidade assim que o
+// arquivo for disponibilizado (GeoJSON, ou KML convertido para GeoJSON).
+const PERIMETRO_UNIDADE_GEOJSON: unknown = null;
 
 const num = (s: string): number => {
   const n = Number(s.replace(/\s/g, "").replace(",", "."));
@@ -125,6 +166,15 @@ const EXEMPLO: Form = {
     { numeroPeca: "", pontos: "B1", distancia: "", coordenada: "", prof: "", larg: "", comp: "" },
     { numeroPeca: "", pontos: "", distancia: "", coordenada: "", prof: "0,60", larg: "0,60", comp: "34,00" },
   ],
+  tipoServico: "Correção de vazamento",
+  tipoServicoOutro: "",
+  obsAdministrativo: "",
+  geoFonte: "",
+  geoLat: "",
+  geoLon: "",
+  utmE: "",
+  utmN: "",
+  entorno: null,
 };
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -136,7 +186,11 @@ const STATUS_LABEL: Record<Status, string> = {
 const DIAMETROS = [20, 25, 32, 40, 50, 63, 75, 85, 110, 150, 160, 200];
 const MATERIAIS = ["PVC", "PEAD", "VINILFER", "PVC-O", "FoFo (ferro fundido)", "Aço", "Cimento amianto", "Outro"];
 const MATERIAIS_PECA = ["PVC", "PEAD", "VINILFER", "FoFo", "Aço", "Outro"];
-const TIPOS_PECA = ["LUVA", "ADAPTADOR", "REDUÇÃO", "TUBO", "TÊ", "TÊ B", "REGISTRO", "OUTRO"];
+const TIPOS_PECA = [
+  "LUVA", "ADAPTADOR", "REDUÇÃO", "TUBO", "TÊ", "TÊ B", "REGISTRO",
+  "VÁLVULA", "HIDRANTE", "CAP", "CRUZETA", "CURVA 90", "CURVA 45",
+  "CURVA 22", "DESCARGA", "OUTRO",
+];
 const TIPOS_REDE = ["Rede de distribuição", "Rede adutora", "Ramal predial / ligação", "Rede de recalque"];
 const CAUSAS = [
   "Rompimento da tubulação",
@@ -191,6 +245,15 @@ function formDaFicha(f: Ficha): Form {
     redesExistentes: f.redesExistentes,
     pecasLista: f.pecasLista,
     pontos: f.pontos,
+    tipoServico: TIPOS_SERVICO.includes(f.tipoServico) ? f.tipoServico : "Outro",
+    tipoServicoOutro: TIPOS_SERVICO.includes(f.tipoServico) ? "" : f.tipoServico,
+    obsAdministrativo: f.obsAdministrativo,
+    geoFonte: (f.geoFonte === "endereco" || f.geoFonte === "informada" ? f.geoFonte : "") as GeoFonte,
+    geoLat: f.geoLat ? String(f.geoLat) : "",
+    geoLon: f.geoLon ? String(f.geoLon) : "",
+    utmE: f.utmE ? String(Math.round(f.utmE * 100) / 100).replace(".", ",") : "",
+    utmN: f.utmN ? String(Math.round(f.utmN * 100) / 100).replace(".", ",") : "",
+    entorno: parseEntorno(f.entornoJson),
   };
 }
 
@@ -248,7 +311,19 @@ export function App() {
   const [notice, setNotice] = useState("");
   const [erro, setErro] = useState("");
   const [confirmandoExclusao, setConfirmandoExclusao] = useState<number | null>(null);
+  const [geoModo, setGeoModo] = useState<"endereco" | "informada">("endereco");
+  const [geoMsg, setGeoMsg] = useState("");
+  const [geoCarregando, setGeoCarregando] = useState("");
+  const [expandidoId, setExpandidoId] = useState<number | null>(null);
+  const [ordenacaoData, setOrdenacaoData] = useState<"desc" | "asc">("desc");
+  const [mapaTipo, setMapaTipo] = useState("");
+  const [mapaBairro, setMapaBairro] = useState("");
+  const [mapaInicio, setMapaInicio] = useState("");
+  const [mapaFim, setMapaFim] = useState("");
+  const [mapaSelecionadoId, setMapaSelecionadoId] = useState<number | null>(null);
+  const [mapaIndisponivel, setMapaIndisponivel] = useState(false);
   const croquiRef = useRef<HTMLDivElement>(null);
+  const geoCacheCliente = useRef(new Map<string, unknown>());
 
   const fichasQuery = useQuery({
     queryKey: ["fichas"],
@@ -290,6 +365,25 @@ export function App() {
     temRamal: form.temRamal,
     redesExistentes: form.redesExistentes,
     pecasTipos: form.pecasLista.map((p) => p.tipo),
+    entorno: form.entorno,
+    centroUtm:
+      num(form.utmE) > 0 && num(form.utmN) > 0
+        ? [num(form.utmE), num(form.utmN)]
+        : null,
+    onMoverPonto: (dxM: number, dyM: number) => {
+      setForm((f) => {
+        const e = num(f.utmE) + dxM;
+        const n = num(f.utmN) + dyM;
+        const { lat, lon } = utmParaLatLon(e, n);
+        return {
+          ...f,
+          utmE: String(Math.round(e * 100) / 100).replace(".", ","),
+          utmN: String(Math.round(n * 100) / 100).replace(".", ","),
+          geoLat: lat.toFixed(7),
+          geoLon: lon.toFixed(7),
+        };
+      });
+    },
   };
   const volumeEscavacao = num(form.escCompM) * num(form.escLargM) * num(form.escProfM);
 
@@ -338,6 +432,14 @@ export function App() {
         redesExistentes: form.redesExistentes,
         pecasLista: form.pecasLista,
         pontos: form.pontos,
+        tipoServico: tipoEfetivo(form),
+        obsAdministrativo: form.obsAdministrativo,
+        geoFonte: form.geoFonte,
+        geoLat: num(form.geoLat),
+        geoLon: num(form.geoLon),
+        utmE: num(form.utmE),
+        utmN: num(form.utmN),
+        entornoJson: form.entorno ? JSON.stringify(form.entorno) : "",
       }),
     onSuccess: ({ ficha }) => {
       setEditingId(ficha.id);
@@ -396,6 +498,15 @@ export function App() {
       folhaNumero: "",
       pecas: "",
       observacoes: "",
+      tipoServico: "Correção de vazamento",
+      tipoServicoOutro: "",
+      obsAdministrativo: "",
+      geoFonte: "",
+      geoLat: "",
+      geoLon: "",
+      utmE: "",
+      utmN: "",
+      entorno: null,
       pecasLista: [pecaVazia()],
       pontos: [
         { ...pontoVazio(), pontos: "A-B" },
@@ -435,11 +546,201 @@ export function App() {
     setNotice("Folha baixada em HTML no padrão Embasa — abra o arquivo e imprima ou salve em PDF pelo navegador.");
   };
 
+  const fichaDxfAtual = (): FichaDxf => ({
+    empreiteira: form.empreiteira,
+    equipe: form.equipe,
+    dataServico: form.dataServico,
+    zona: form.zona,
+    numeroCroqui: form.numeroCroqui,
+    matriculaSS: form.matriculaSS,
+    numeroSicar: form.numeroSicar,
+    folhaNumero: form.folhaNumero,
+    escala: form.escala,
+    logradouro: form.logradouro,
+    numeroRef: form.numeroRef,
+    bairro: form.bairro,
+    municipio: form.municipio,
+    transversal: form.transversal,
+    tipoServico: tipoEfetivo(form),
+    material: form.material,
+    diametroMm: num(form.diametroMm),
+    trechoM: num(form.trechoM),
+    escCompM: num(form.escCompM),
+    escLargM: num(form.escLargM),
+    escProfM: num(form.escProfM),
+    pavimento: form.pavimento,
+    profundidadeRedeM: num(form.profundidadeRedeM),
+    ladoRua: form.ladoRua,
+    temRegistro: form.temRegistro,
+    temRamal: form.temRamal,
+    redesExistentes: form.redesExistentes,
+    observacoes: form.observacoes,
+    obsAdministrativo: form.obsAdministrativo,
+    pecasLista: form.pecasLista,
+    pontos: form.pontos,
+    geoFonte: form.geoFonte,
+    geoLat: num(form.geoLat),
+    geoLon: num(form.geoLon),
+    utmE: num(form.utmE),
+    utmN: num(form.utmN),
+    entorno: form.entorno,
+  });
+
+  const exportarDxf = () => {
+    const ficha = fichaDxfAtual();
+    const dxf = gerarDxf(ficha);
+    const validacao = validarDxf(dxf);
+    if (!validacao.ok) {
+      setErro(`O DXF gerado não passou na validação: ${validacao.erros.join(" ")}`);
+      return;
+    }
+    const nome = nomeArquivoDxf(ficha);
+    baixar(nome, dxf, "application/dxf");
+    setErro("");
+    setNotice(
+      `DXF exportado (${nome}) no padrão Embasa — layers, blocos com MATCHKEY/NUMERO e ` +
+        (ficha.utmE > 0
+          ? `coordenadas UTM reais (E ${fmtCoord(ficha.utmE)} · N ${fmtCoord(ficha.utmN)}). `
+          : "coordenadas locais em metros (sem georreferenciamento). ") +
+        "Abra no AutoCAD e salve como DWG.",
+    );
+  };
+
+  // ---------- Georreferenciamento ----------
+  const aplicarCoordenadas = (lat: number, lon: number, fonte: GeoFonte) => {
+    const { e, n } = latLonParaUtm(lat, lon);
+    setForm((f) => ({
+      ...f,
+      geoFonte: fonte,
+      geoLat: lat.toFixed(7),
+      geoLon: lon.toFixed(7),
+      utmE: String(Math.round(e * 100) / 100).replace(".", ","),
+      utmN: String(Math.round(n * 100) / 100).replace(".", ","),
+    }));
+    return { e, n };
+  };
+
+  const buscarEntornoPara = async (lat: number, lon: number): Promise<boolean> => {
+    const chave = `entorno:${lat.toFixed(5)},${lon.toFixed(5)}`;
+    const emCache = geoCacheCliente.current.get(chave) as Entorno | undefined;
+    if (emCache) {
+      setForm((f) => ({ ...f, entorno: emCache }));
+      return true;
+    }
+    setGeoCarregando("Buscando vias e edificações do entorno (OpenStreetMap)…");
+    try {
+      const r = await api.buscarEntorno({ lat, lon, raioM: 120 });
+      if (r.ok && r.vias.length > 0) {
+        const entorno = entornoParaUtm({ vias: r.vias, edificacoes: r.edificacoes });
+        geoCacheCliente.current.set(chave, entorno);
+        setForm((f) => ({ ...f, entorno }));
+        return true;
+      }
+      setForm((f) => ({ ...f, entorno: null }));
+      setGeoMsg(
+        r.ok
+          ? "Coordenadas aplicadas, mas nenhuma via foi encontrada no entorno — croqui esquemático nas coordenadas informadas."
+          : `${r.erro} Coordenadas mantidas; croqui esquemático.`,
+      );
+      return false;
+    } catch {
+      setForm((f) => ({ ...f, entorno: null }));
+      setGeoMsg("Falha ao buscar o entorno real. Coordenadas mantidas; croqui esquemático.");
+      return false;
+    } finally {
+      setGeoCarregando("");
+    }
+  };
+
+  const buscarPeloEndereco = async () => {
+    if (!form.logradouro.trim()) {
+      setGeoMsg("Informe o logradouro (na seção Endereço) para buscar pelo endereço.");
+      return;
+    }
+    setGeoMsg("");
+    setGeoCarregando("Buscando o endereço no OpenStreetMap…");
+    try {
+      const chave = `geo:${form.logradouro}|${form.numeroRef}|${form.bairro}|${form.municipio}`.toLowerCase();
+      let resultado = geoCacheCliente.current.get(chave) as
+        | { lat: number; lon: number; displayName: string }
+        | undefined;
+      if (!resultado) {
+        const r = await api.geocodificarEndereco({
+          logradouro: form.logradouro,
+          numeroRef: form.numeroRef,
+          bairro: form.bairro,
+          municipio: form.municipio || "Salvador/BA",
+        });
+        if (!r.ok) {
+          setGeoMsg(r.erro);
+          return;
+        }
+        resultado = { lat: r.lat, lon: r.lon, displayName: r.displayName };
+        geoCacheCliente.current.set(chave, resultado);
+      }
+      const { e, n } = aplicarCoordenadas(resultado.lat, resultado.lon, "endereco");
+      const entornoOk = await buscarEntornoPara(resultado.lat, resultado.lon);
+      if (entornoOk) {
+        setGeoMsg(
+          `Endereço localizado: ${resultado.displayName} — UTM E ${fmtCoord(e)} · N ${fmtCoord(n)} (SIRGAS2000 24S). ` +
+            "Ajuste o ponto arrastando o marcador no croqui ou editando E/N.",
+        );
+      }
+    } catch {
+      setGeoMsg("Falha na busca pelo endereço. O croqui esquemático continua disponível.");
+    } finally {
+      setGeoCarregando("");
+    }
+  };
+
+  const aplicarCoordenadasInformadas = async () => {
+    const e = num(form.utmE);
+    const n = num(form.utmN);
+    const lat = num(form.geoLat);
+    const lon = num(form.geoLon);
+    let latFinal = 0;
+    let lonFinal = 0;
+    if (e > 0 && n > 0) {
+      if (e < 100000 || e > 900000 || n < 6000000 || n > 10100000) {
+        setGeoMsg("Coordenadas UTM fora da faixa esperada (E entre 100.000 e 900.000; N entre 6.000.000 e 10.100.000). Confira os valores.");
+        return;
+      }
+      const convertido = utmParaLatLon(e, n);
+      latFinal = convertido.lat;
+      lonFinal = convertido.lon;
+    } else if (lat !== 0 && lon !== 0) {
+      if (lat < -35 || lat > 6 || lon < -75 || lon > -30) {
+        setGeoMsg("Latitude/longitude fora do Brasil. Confira os valores (ex.: lat -12,9957 · lon -38,4456).");
+        return;
+      }
+      latFinal = lat;
+      lonFinal = lon;
+    } else {
+      setGeoMsg("Informe UTM E/N ou latitude/longitude (a coordenada pode vir da matrícula no sistema da Embasa).");
+      return;
+    }
+    setGeoMsg("");
+    const utm = aplicarCoordenadas(latFinal, lonFinal, "informada");
+    const entornoOk = await buscarEntornoPara(latFinal, lonFinal);
+    if (entornoOk) {
+      setGeoMsg(
+        `Coordenadas aplicadas: UTM E ${fmtCoord(utm.e)} · N ${fmtCoord(utm.n)} (SIRGAS2000 24S), com entorno real. ` +
+          "Ajuste o ponto arrastando o marcador no croqui ou editando E/N.",
+      );
+    }
+  };
+
+  const limparGeorreferenciamento = () => {
+    setForm((f) => ({ ...f, geoFonte: "", geoLat: "", geoLon: "", utmE: "", utmN: "", entorno: null }));
+    setGeoMsg("Georreferenciamento removido — croqui esquemático em coordenadas locais.");
+  };
+
   const totais = useMemo(() => {
     const metros = fichas.reduce((s, f) => s + f.trechoM, 0);
     const volume = fichas.reduce((s, f) => s + f.escCompM * f.escLargM * f.escProfM, 0);
     const porDiametro = new Map<string, { qtd: number; metros: number }>();
     const porBairro = new Map<string, { qtd: number; metros: number }>();
+    const porServico = new Map<string, { qtd: number; metros: number }>();
     for (const f of fichas) {
       const dk = `DN${fmt(f.diametroMm, 0)} · ${f.material}`;
       const d = porDiametro.get(dk) ?? { qtd: 0, metros: 0 };
@@ -447,18 +748,107 @@ export function App() {
       const bk = f.bairro || "(sem bairro)";
       const b = porBairro.get(bk) ?? { qtd: 0, metros: 0 };
       b.qtd += 1; b.metros += f.trechoM; porBairro.set(bk, b);
+      const sk = f.tipoServico || "Correção de vazamento";
+      const s = porServico.get(sk) ?? { qtd: 0, metros: 0 };
+      s.qtd += 1; s.metros += f.trechoM; porServico.set(sk, s);
     }
     const ordenar = (m: Map<string, { qtd: number; metros: number }>) =>
       [...m.entries()].sort((a, b) => b[1].metros - a[1].metros);
-    return { metros, volume, porDiametro: ordenar(porDiametro), porBairro: ordenar(porBairro) };
+    return {
+      metros,
+      volume,
+      porDiametro: ordenar(porDiametro),
+      porBairro: ordenar(porBairro),
+      porServico: ordenar(porServico),
+    };
   }, [fichas]);
 
-  const fichasFiltradas = fichas.filter((f) => {
-    const q = busca.trim().toLowerCase();
-    if (!q) return true;
-    return [f.protocolo, f.logradouro, f.bairro, f.municipio, f.material, f.numeroSicar, f.zona, String(f.diametroMm)]
-      .join(" ").toLowerCase().includes(q);
+  const fichasFiltradas = fichas
+    .filter((f) => {
+      const q = busca.trim().toLowerCase();
+      if (!q) return true;
+      return [
+        f.protocolo, f.logradouro, f.numeroRef, f.bairro, f.municipio, f.material,
+        f.numeroSicar, f.zona, f.matriculaSS, f.tipoServico, f.equipe, String(f.diametroMm),
+      ]
+        .join(" ").toLowerCase().includes(q);
+    })
+    .sort((a, b) =>
+      ordenacaoData === "desc"
+        ? b.dataServico.localeCompare(a.dataServico) || b.id - a.id
+        : a.dataServico.localeCompare(b.dataServico) || a.id - b.id,
+    );
+
+  // ---------- Mapa da unidade ----------
+  const fichasGeo = fichas.filter((f) => f.utmE > 0 && f.utmN > 0 && f.geoLat !== 0);
+  const fichasSemGeo = fichas.filter((f) => !(f.utmE > 0 && f.utmN > 0 && f.geoLat !== 0));
+  const mapaFiltradas = fichasGeo.filter((f) => {
+    if (mapaTipo && f.tipoServico !== mapaTipo) return false;
+    if (mapaBairro && f.bairro !== mapaBairro) return false;
+    if (mapaInicio && f.dataServico < mapaInicio) return false;
+    if (mapaFim && f.dataServico > mapaFim) return false;
+    return true;
   });
+  const mapaSelecionada = fichas.find((f) => f.id === mapaSelecionadoId) ?? null;
+  const tiposNoMapa = [...new Set(fichas.map((f) => f.tipoServico).filter(Boolean))].sort();
+  const bairrosNoMapa = [...new Set(fichas.map((f) => f.bairro).filter(Boolean))].sort();
+  const overlaysMapa = useMemo(() => {
+    const features = mapaFiltradas
+      .filter((f) => f.trechoM > 0)
+      .map((f) => {
+        const trecho = trechoRede(parseEntorno(f.entornoJson), [f.utmE, f.utmN], f.trechoM, f.ladoRua);
+        return {
+          type: "Feature",
+          properties: { id: f.id },
+          geometry: {
+            type: "LineString",
+            coordinates: trecho.caminho.map(([e, n]) => {
+              const { lat, lon } = utmParaLatLon(e, n);
+              return [lon, lat];
+            }),
+          },
+        };
+      });
+    const overlays: unknown[] = [
+      {
+        id: "trechos-executados",
+        data: { type: "FeatureCollection", features },
+        layers: [
+          {
+            id: "trechos-executados-linha",
+            type: "line",
+            source: "trechos-executados",
+            layout: { "line-cap": "round", "line-join": "round" },
+            paint: { "line-color": "#5f7d95", "line-width": 3, "line-opacity": 0.8 },
+          },
+        ],
+      },
+    ];
+    // Perímetro oficial da área de atendimento: quando o arquivo
+    // (GeoJSON/KML convertido) for disponibilizado, basta preencher
+    // PERIMETRO_UNIDADE_GEOJSON para sobrepor ao mapa base.
+    if (PERIMETRO_UNIDADE_GEOJSON) {
+      overlays.push({
+        id: "perimetro-unidade",
+        data: PERIMETRO_UNIDADE_GEOJSON,
+        layers: [
+          {
+            id: "perimetro-unidade-preenchimento",
+            type: "fill",
+            source: "perimetro-unidade",
+            paint: { "fill-color": "#cfe2f1", "fill-opacity": 0.18 },
+          },
+          {
+            id: "perimetro-unidade-linha",
+            type: "line",
+            source: "perimetro-unidade",
+            paint: { "line-color": "#5f7d95", "line-width": 1.6, "line-dasharray": [3, 2] },
+          },
+        ],
+      });
+    }
+    return overlays;
+  }, [mapaFiltradas]);
 
   const painel = (qual: Aba) => `${aba === qual ? "block" : "hidden"} lg:block`;
 
@@ -523,11 +913,12 @@ export function App() {
             </p>
           ) : null}
 
-          <div className="mt-6 grid grid-cols-3 border-b border-[var(--border)] lg:hidden" role="tablist" aria-label="Seções da ficha">
+          <div className="mt-6 grid grid-cols-4 border-b border-[var(--border)] lg:hidden" role="tablist" aria-label="Seções da ficha">
             {([
               ["ficha", "Folha e croqui"],
               ["dados", "Dados"],
-              ["registros", `Registros (${fichas.length})`],
+              ["registros", `Cadastros executados (${fichas.length})`],
+              ["mapa", "Mapa da unidade"],
             ] as [Aba, string][]).map(([qual, rotulo]) => (
               <button
                 key={qual}
@@ -535,7 +926,7 @@ export function App() {
                 role="tab"
                 aria-selected={aba === qual}
                 onClick={() => setAba(qual)}
-                className={`-mb-px border-b px-2 text-sm ${aba === qual ? "border-[#a9c6dc] font-medium text-[var(--text)]" : "border-transparent font-normal text-[var(--dim)]"}`}
+                className={`-mb-px border-b px-1 text-[12.5px] leading-tight ${aba === qual ? "border-[#a9c6dc] font-medium text-[var(--text)]" : "border-transparent font-normal text-[var(--dim)]"}`}
               >
                 {rotulo}
               </button>
@@ -630,7 +1021,144 @@ export function App() {
                 </div>
               </SecaoForm>
 
+              {/* Georreferenciamento */}
+              <fieldset className="border-t border-[var(--border)] pt-5">
+                <legend className="float-left mb-1 w-full text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                  Georreferenciamento (croqui na via real + DXF em UTM)
+                </legend>
+                <div className="clear-both">
+                  <div className="grid grid-cols-2 border border-[var(--border)]" role="tablist" aria-label="Forma de georreferenciar">
+                    {([
+                      ["endereco", "Buscar pelo endereço"],
+                      ["informada", "Informar coordenadas"],
+                    ] as const).map(([modo, rotulo]) => (
+                      <button
+                        key={modo}
+                        type="button"
+                        role="tab"
+                        aria-selected={geoModo === modo}
+                        onClick={() => setGeoModo(modo)}
+                        className={`min-h-11 px-2 text-[13.5px] ${geoModo === modo ? "bg-[var(--accent)] font-medium text-[var(--on-accent)]" : "bg-transparent font-normal text-[var(--dim)]"}`}
+                      >
+                        {rotulo}
+                      </button>
+                    ))}
+                  </div>
+
+                  {geoModo === "endereco" ? (
+                    <div className="mt-3">
+                      <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                        Usa logradouro, número, bairro e município (padrão Salvador/BA,
+                        editável acima) para localizar o ponto no OpenStreetMap e
+                        desenhar a via no traçado real, com as edificações do entorno.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => void buscarPeloEndereco()}
+                        disabled={geoCarregando !== ""}
+                        className="mt-2.5 min-h-11 w-full border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60 dark:border-[var(--border)]"
+                      >
+                        {geoCarregando ? "Buscando…" : "Buscar endereço e entorno real"}
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="mt-3">
+                      <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                        Digite as coordenadas obtidas do sistema da Embasa pela
+                        matrícula/SS (campo no cabeçalho) — UTM E/N ou latitude/longitude.
+                        O entorno real é buscado em volta do ponto.
+                      </p>
+                      <div className="mt-2.5 grid grid-cols-2 gap-3">
+                        <Campo id="utmE" label="UTM E (m)">
+                          <input id="utmE" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.utmE} onChange={(e) => set("utmE", e.target.value)} placeholder="Ex.: 560122,59" />
+                        </Campo>
+                        <Campo id="utmN" label="UTM N (m)">
+                          <input id="utmN" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.utmN} onChange={(e) => set("utmN", e.target.value)} placeholder="Ex.: 8563274,32" />
+                        </Campo>
+                        <Campo id="geoLat" label="Latitude">
+                          <input id="geoLat" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.geoLat} onChange={(e) => set("geoLat", e.target.value.replace(",", "."))} placeholder="Ex.: -12.9957006" />
+                        </Campo>
+                        <Campo id="geoLon" label="Longitude">
+                          <input id="geoLon" type="text" inputMode="decimal" className={`${inputCls} font-mono`} value={form.geoLon} onChange={(e) => set("geoLon", e.target.value.replace(",", "."))} placeholder="Ex.: -38.4455925" />
+                        </Campo>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void aplicarCoordenadasInformadas()}
+                        disabled={geoCarregando !== ""}
+                        className="mt-2.5 min-h-11 w-full border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] disabled:opacity-60 dark:border-[var(--border)]"
+                      >
+                        {geoCarregando ? "Buscando entorno…" : "Aplicar coordenadas e buscar entorno real"}
+                      </button>
+                    </div>
+                  )}
+
+                  {geoCarregando ? (
+                    <p role="status" className="mt-2.5 text-[13px] text-[var(--dim)]">{geoCarregando}</p>
+                  ) : null}
+                  {geoMsg ? (
+                    <p role="status" className="mt-2.5 border border-[var(--border)] bg-[var(--surface2)]/60 px-3 py-2.5 text-[13px] leading-relaxed">
+                      {geoMsg}
+                    </p>
+                  ) : null}
+
+                  {form.geoFonte && num(form.utmE) > 0 ? (
+                    <div className="mt-3 border border-[#cfe2f1] bg-[#eef5fa] px-3 py-2.5 dark:border-[var(--border)] dark:bg-[var(--surface2)]">
+                      <p className="text-[13px] leading-relaxed">
+                        <span className="font-medium">
+                          {form.geoFonte === "endereco" ? "Busca pelo endereço" : "Coordenadas informadas"}
+                        </span>
+                        {" · "}UTM E {fmtCoord(num(form.utmE))} · N {fmtCoord(num(form.utmN))} (SIRGAS2000 24S)
+                        <br />
+                        <span className="font-mono text-[12.5px] text-[var(--dim)]">
+                          lat {form.geoLat} · lon {form.geoLon}
+                          {form.entorno ? ` · entorno real: ${form.entorno.vias.length} vias, ${form.entorno.edificacoes.length} edificações` : " · sem entorno real (esquemático)"}
+                        </span>
+                      </p>
+                      <p className="mt-1 text-[12.5px] text-[var(--dim)]">
+                        Ajuste fino: arraste o marcador no croqui ou edite E/N em
+                        “Informar coordenadas”. O DXF sai nessas coordenadas reais.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={limparGeorreferenciamento}
+                        className="mt-2 min-h-10 border border-[var(--border)] bg-transparent px-3 text-[13px] font-normal"
+                      >
+                        Remover georreferenciamento
+                      </button>
+                    </div>
+                  ) : (
+                    <p className="mt-3 text-[12.5px] leading-relaxed text-[var(--dim)]">
+                      Sem georreferenciamento, o croqui é esquemático e o DXF sai em
+                      coordenadas locais (metros), sem encaixar na base da Embasa.
+                    </p>
+                  )}
+                </div>
+              </fieldset>
+
               <SecaoForm titulo="Rede e serviço">
+                <Campo id="tipoServico" label="Tipo de serviço realizado *" className="col-span-2">
+                  <select
+                    id="tipoServico"
+                    className={`${inputCls} font-medium`}
+                    value={form.tipoServico}
+                    onChange={(e) => set("tipoServico", e.target.value)}
+                  >
+                    {TIPOS_SERVICO.map((t) => <option key={t} value={t}>{t}</option>)}
+                  </select>
+                </Campo>
+                {form.tipoServico === "Outro" ? (
+                  <Campo id="tipoServicoOutro" label="Descreva o serviço" className="col-span-2">
+                    <input
+                      id="tipoServicoOutro"
+                      {...FIELDS.saveFicha.tipoServico}
+                      className={inputCls}
+                      value={form.tipoServicoOutro}
+                      onChange={(e) => set("tipoServicoOutro", e.target.value)}
+                      placeholder="Ex.: instalação de ventosa"
+                    />
+                  </Campo>
+                ) : null}
                 <Campo id="tipoRede" label="Tipo de rede" className="col-span-2">
                   <select id="tipoRede" className={inputCls} value={form.tipoRede} onChange={(e) => set("tipoRede", e.target.value)}>
                     {TIPOS_REDE.map((t) => <option key={t} value={t}>{t}</option>)}
@@ -818,9 +1346,20 @@ export function App() {
                 </div>
               </fieldset>
 
-              <SecaoForm titulo="Observação (rodapé da folha)">
-                <Campo id="observacoes" label="Observação" className="col-span-2">
+              <SecaoForm titulo="Observações">
+                <Campo id="observacoes" label="Observação técnica (rodapé da folha)" className="col-span-2">
                   <textarea id="observacoes" {...FIELDS.saveFicha.observacoes} rows={3} className={inputCls} value={form.observacoes} onChange={(e) => set("observacoes", e.target.value)} placeholder="Ex.: A REDE DE DN 50 PVC ESTA NA VIA." />
+                </Campo>
+                <Campo id="obsAdministrativo" label="Observação do administrativo" className="col-span-2">
+                  <textarea
+                    id="obsAdministrativo"
+                    {...FIELDS.saveFicha.obsAdministrativo}
+                    rows={3}
+                    className={inputCls}
+                    value={form.obsAdministrativo}
+                    onChange={(e) => set("obsAdministrativo", e.target.value)}
+                    placeholder="Anotações de quem está fazendo a ficha (pendências, conferências, contatos…)"
+                  />
                 </Campo>
               </SecaoForm>
 
@@ -844,6 +1383,14 @@ export function App() {
               <button type="button" onClick={baixarCroqui} className="border border-[var(--border)] bg-transparent px-4 text-sm font-normal">
                 Baixar croqui (SVG)
               </button>
+              <button type="button" onClick={exportarDxf} className="border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+                Exportar DXF (padrão Embasa)
+              </button>
+              <span className="flex items-center text-[12.5px] text-[var(--dim)]">
+                {num(form.utmE) > 0
+                  ? `DXF em UTM real · E ${fmtCoord(num(form.utmE))} · N ${fmtCoord(num(form.utmN))}`
+                  : "DXF em coordenadas locais (sem georreferenciamento)"}
+              </span>
               <button type="button" onClick={() => setAba("dados")} className="border border-[var(--border)] bg-transparent px-4 text-sm font-normal lg:hidden">
                 Editar dados
               </button>
@@ -852,23 +1399,24 @@ export function App() {
           </section>
         </div>
 
-        {/* ------- Registros e controle ------- */}
-        <section aria-label="Registros salvos e controle" className={`${painel("registros")} no-print mt-6 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
+        {/* ------- Cadastros executados ------- */}
+        <section aria-label="Cadastros executados" className={`${painel("registros")} no-print mt-6 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
           <div className="flex flex-wrap items-center gap-3">
             <h2 className="flex-1 text-lg font-medium text-[var(--text)]">
-              Cadastro de correções <span className="font-mono text-sm font-normal text-[var(--dim)]">({fichas.length})</span>
+              Cadastros executados <span className="font-mono text-sm font-normal text-[var(--dim)]">({fichas.length})</span>
             </h2>
             <input
-              aria-label="Buscar fichas por rua, bairro, SICAR, zona ou diâmetro"
+              aria-label="Buscar cadastros por matrícula, bairro, logradouro ou serviço"
               className={`${inputCls} max-w-xs`}
               value={busca}
               onChange={(e) => setBusca(e.target.value)}
-              placeholder="Buscar rua, bairro, SICAR…"
+              placeholder="Buscar matrícula, bairro, rua, serviço…"
             />
           </div>
 
           {fichas.length > 0 ? (
-            <div className="mt-4 grid gap-4 sm:grid-cols-2">
+            <div className="mt-4 grid gap-4 sm:grid-cols-3">
+              <ResumoLista titulo="Por tipo de serviço" itens={totais.porServico} />
               <ResumoLista titulo="Por diâmetro / material" itens={totais.porDiametro} />
               <ResumoLista titulo="Por bairro / localidade" itens={totais.porBairro} />
             </div>
@@ -876,57 +1424,277 @@ export function App() {
 
           <div className="mt-4">
             {fichasQuery.isPending ? (
-              <p className="py-6 text-center text-sm text-[var(--dim)]">Carregando fichas…</p>
+              <p className="py-6 text-center text-sm text-[var(--dim)]">Carregando cadastros…</p>
             ) : fichasQuery.isError ? (
               <p className="py-6 text-center text-sm font-normal">
-                Não foi possível carregar as fichas.{" "}
+                Não foi possível carregar os cadastros.{" "}
                 <button type="button" className="underline" onClick={() => void fichasQuery.refetch()}>Tentar de novo</button>
               </p>
             ) : fichas.length === 0 ? (
               <p className="border border-dashed border-[var(--border)] px-4 py-8 text-center text-[15px] text-[var(--dim)]">
-                Nenhuma ficha salva ainda. A folha ao lado já vem preenchida com o exemplo
+                Nenhum cadastro salvo ainda. A folha já vem preenchida com o exemplo
                 da Rua Mons. Gaspar Sadoc — ajuste os dados (ou toque em “Nova ficha”)
                 e salve para começar o cadastro.
               </p>
             ) : fichasFiltradas.length === 0 ? (
-              <p className="py-6 text-center text-sm text-[var(--dim)]">Nenhuma ficha encontrada para “{busca}”.</p>
+              <p className="py-6 text-center text-sm text-[var(--dim)]">Nenhum cadastro encontrado para “{busca}”.</p>
             ) : (
-              <ul className="divide-y divide-[var(--border)]">
-                {fichasFiltradas.map((f) => (
-                  <li key={f.id} className="flex flex-wrap items-center gap-x-4 gap-y-2 py-3">
-                    <div className="min-w-[220px] flex-1">
-                      <p className="font-medium">
-                        {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""}
-                        {f.bairro ? <span className="font-normal text-[var(--dim)]"> · {f.bairro}</span> : null}
-                      </p>
-                      <p className="font-mono text-[13px] text-[var(--dim)]">
-                        {f.numeroSicar ? `SICAR ${f.numeroSicar} · ` : ""}{dataBr(f.dataServico)} · DN{fmt(f.diametroMm, 0)} {f.material} · {fmt(f.trechoM)} m substituídos
-                      </p>
-                    </div>
-                    <span className={`border px-2.5 py-1 text-[12px] font-normal ${f.status === "concluida" ? "border-[#cfe2f1] bg-[#eef5fa] text-[#5f7d95] dark:border-[var(--border)] dark:bg-transparent dark:text-[var(--dim)]" : "border-[#e5d3c3] bg-[#faf3ec] text-[#9a7a5c] dark:border-[var(--border)] dark:bg-transparent dark:text-[var(--dim)]"}`}>
-                      {STATUS_LABEL[f.status]}
-                    </span>
-                    <button type="button" onClick={() => abrirFicha(f)} className="border border-[var(--border)] px-3.5 text-sm font-normal">
-                      Abrir folha
-                    </button>
-                    {confirmandoExclusao === f.id ? (
-                      <span className="flex items-center gap-1.5">
-                        <button type="button" onClick={() => excluir.mutate(f.id)} disabled={excluir.isPending} className="border border-[#d9bda6] bg-[#f3e4d6] px-3.5 text-sm font-medium text-[#7a5c44] disabled:opacity-60 dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
-                          Confirmar exclusão
+              <div className="overflow-x-auto border border-[var(--border)]">
+                <table className="w-full min-w-[880px] border-collapse text-left">
+                  <thead>
+                    <tr className="bg-[var(--surface2)]/70">
+                      {["Matrícula", "Bairro", "Logradouro", "Referência", "Serviço executado"].map((h) => (
+                        <th key={h} className="border-b border-[var(--border)] px-3 py-2.5 text-[11px] font-medium tracking-[0.12em] text-[var(--dim)] uppercase">
+                          {h}
+                        </th>
+                      ))}
+                      <th className="border-b border-[var(--border)] px-3 py-2.5">
+                        <button
+                          type="button"
+                          onClick={() => setOrdenacaoData(ordenacaoData === "desc" ? "asc" : "desc")}
+                          aria-label={`Ordenar por data (${ordenacaoData === "desc" ? "mais recentes primeiro" : "mais antigas primeiro"})`}
+                          className="min-h-0 text-[11px] font-medium tracking-[0.12em] text-[var(--accent-strong)] uppercase"
+                        >
+                          Data {ordenacaoData === "desc" ? "↓" : "↑"}
                         </button>
-                        <button type="button" onClick={() => setConfirmandoExclusao(null)} className="border border-[var(--border)] px-3 text-sm font-normal">
-                          Cancelar
-                        </button>
-                      </span>
-                    ) : (
-                      <button type="button" onClick={() => setConfirmandoExclusao(f.id)} className="px-3 text-sm font-normal text-[#b08a6a]">
-                        Excluir
-                      </button>
-                    )}
-                  </li>
-                ))}
-              </ul>
+                      </th>
+                      {["Equipe", "SICAR / folha", ""].map((h) => (
+                        <th key={h} className="border-b border-[var(--border)] px-3 py-2.5 text-[11px] font-medium tracking-[0.12em] text-[var(--dim)] uppercase">
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fichasFiltradas.map((f) => {
+                      const referencia =
+                        f.transversal ||
+                        f.pecasLista.find((p) => p.referencia)?.referencia ||
+                        "—";
+                      const expandido = expandidoId === f.id;
+                      return (
+                        <tr
+                          key={f.id}
+                          className={`border-b border-[var(--border)] align-top ${expandido ? "bg-[#eef5fa] dark:bg-[var(--surface2)]" : ""}`}
+                        >
+                          <td className="px-3 py-2.5 font-mono text-[13px]">{f.matriculaSS || "—"}</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.bairro || "—"}</td>
+                          <td className="px-3 py-2.5 text-[13.5px] font-medium">
+                            {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""}
+                            <span className="block font-mono text-[12px] font-normal text-[var(--dim)]">
+                              DN{fmt(f.diametroMm, 0)} {f.material} · {fmt(f.trechoM)} m
+                              {f.utmE > 0 ? " · georreferenciado" : " · sem localização"}
+                            </span>
+                          </td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{referencia}</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.tipoServico}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px] whitespace-nowrap">{dataBr(f.dataServico)}</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.equipe || "—"}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px] whitespace-nowrap">
+                            {f.numeroSicar || "—"}
+                            {f.folhaNumero ? <span className="block text-[12px] text-[var(--dim)]">folha {f.folhaNumero}</span> : null}
+                          </td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            <button
+                              type="button"
+                              aria-expanded={expandido}
+                              aria-label={`${expandido ? "Fechar" : "Abrir"} ficha de ${f.logradouro}`}
+                              onClick={() => {
+                                if (expandido) {
+                                  setExpandidoId(null);
+                                } else {
+                                  abrirFicha(f);
+                                  setExpandidoId(f.id);
+                                  setAba("registros");
+                                }
+                              }}
+                              className="min-h-9 border border-[#bcd4e8] bg-[var(--accent)] px-3 text-[13px] font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                            >
+                              {expandido ? "Fechar" : "Abrir"}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             )}
+          </div>
+
+          {expandidoId !== null && editingId === expandidoId ? (
+            <div className="mt-4 border border-[var(--border)] bg-[var(--surface2)]/40 p-3 sm:p-4">
+              <div className="mb-3 flex flex-wrap gap-2">
+                <button type="button" onClick={baixarFicha} className="border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+                  Baixar folha A4 (HTML p/ PDF)
+                </button>
+                <button type="button" onClick={baixarCroqui} className="border border-[var(--border)] bg-transparent px-3.5 text-sm font-normal">
+                  Croqui SVG
+                </button>
+                <button type="button" onClick={exportarDxf} className="border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+                  Exportar DXF (padrão Embasa)
+                </button>
+                <button type="button" onClick={() => setAba("dados")} className="border border-[var(--border)] bg-transparent px-3.5 text-sm font-normal">
+                  Editar
+                </button>
+                {confirmandoExclusao === expandidoId ? (
+                  <span className="flex items-center gap-1.5">
+                    <button type="button" onClick={() => excluir.mutate(expandidoId)} disabled={excluir.isPending} className="border border-[#d9bda6] bg-[#f3e4d6] px-3.5 text-sm font-medium text-[#7a5c44] disabled:opacity-60 dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
+                      Confirmar exclusão
+                    </button>
+                    <button type="button" onClick={() => setConfirmandoExclusao(null)} className="border border-[var(--border)] px-3 text-sm font-normal">
+                      Cancelar
+                    </button>
+                  </span>
+                ) : (
+                  <button type="button" onClick={() => setConfirmandoExclusao(expandidoId)} className="px-3 text-sm font-normal text-[#b08a6a]">
+                    Excluir
+                  </button>
+                )}
+              </div>
+              <FolhaOficial form={form} croquiData={croquiData} croquiRef={croquiRef} />
+            </div>
+          ) : null}
+        </section>
+
+        {/* ------- Mapa da unidade ------- */}
+        <section aria-label="Mapa da unidade" className={`${painel("mapa")} no-print mt-6 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
+          <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+            <h2 className="text-lg font-medium text-[var(--text)]">Mapa da unidade</h2>
+            <p className="text-sm text-[var(--dim)]">
+              Intervenções executadas em Salvador e Lauro de Freitas/BA ·{" "}
+              <span className="font-mono">{mapaFiltradas.length}</span> visível(is) de{" "}
+              <span className="font-mono">{fichasGeo.length}</span> georreferenciada(s)
+            </p>
+          </div>
+
+          <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+            <Campo id="mapaTipo" label="Tipo de serviço">
+              <select id="mapaTipo" className={inputCls} value={mapaTipo} onChange={(e) => setMapaTipo(e.target.value)}>
+                <option value="">Todos</option>
+                {tiposNoMapa.map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+            </Campo>
+            <Campo id="mapaBairro" label="Bairro">
+              <select id="mapaBairro" className={inputCls} value={mapaBairro} onChange={(e) => setMapaBairro(e.target.value)}>
+                <option value="">Todos</option>
+                {bairrosNoMapa.map((b) => <option key={b} value={b}>{b}</option>)}
+              </select>
+            </Campo>
+            <Campo id="mapaInicio" label="Período — de">
+              <input id="mapaInicio" type="date" className={inputCls} value={mapaInicio} onChange={(e) => setMapaInicio(e.target.value)} />
+            </Campo>
+            <Campo id="mapaFim" label="Período — até">
+              <input id="mapaFim" type="date" className={inputCls} value={mapaFim} onChange={(e) => setMapaFim(e.target.value)} />
+            </Campo>
+          </div>
+
+          <div className="mt-4 grid items-start gap-4 lg:grid-cols-[minmax(0,1fr)_300px]">
+            <div className="min-w-0">
+              {mapaIndisponivel ? (
+                <div className="border border-dashed border-[var(--border)] px-4 py-6">
+                  <p className="text-sm font-medium">Mapa indisponível neste navegador — intervenções georreferenciadas:</p>
+                  <ul className="mt-3 space-y-2">
+                    {mapaFiltradas.map((f) => (
+                      <li key={f.id} className="flex flex-wrap items-center gap-2 text-sm">
+                        <span className="flex-1">
+                          {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""} · {f.bairro} · {f.tipoServico} · {dataBr(f.dataServico)}
+                        </span>
+                        <button type="button" onClick={() => { abrirFicha(f); setExpandidoId(f.id); setAba("registros"); }} className="min-h-9 border border-[var(--border)] px-3 text-[13px]">
+                          Abrir ficha
+                        </button>
+                      </li>
+                    ))}
+                    {mapaFiltradas.length === 0 ? (
+                      <li className="text-sm text-[var(--dim)]">Nenhuma intervenção georreferenciada nos filtros atuais.</li>
+                    ) : null}
+                  </ul>
+                </div>
+              ) : (
+                <MapViewer
+                  className="h-[420px] w-full border border-[var(--border)] sm:h-[520px]"
+                  baseStyle="light"
+                  center={{ lat: -12.93, lng: -38.43 }}
+                  zoom={11}
+                  places={mapaFiltradas.map((f) => ({
+                    label: `${f.logradouro}${f.numeroRef ? `, ${f.numeroRef}` : ""}`,
+                    lat: f.geoLat,
+                    lng: f.geoLon,
+                  }))}
+                  overlays={overlaysMapa}
+                  selectedIndex={
+                    mapaSelecionadoId === null
+                      ? null
+                      : mapaFiltradas.findIndex((f) => f.id === mapaSelecionadoId)
+                  }
+                  onSelectPlace={(indice) => {
+                    setMapaSelecionadoId(indice === null ? null : (mapaFiltradas[indice]?.id ?? null));
+                  }}
+                  marker={(_place, _indice, selecionado) =>
+                    `<div style="width:${selecionado ? 14 : 10}px;height:${selecionado ? 14 : 10}px;background:${selecionado ? "#c25e4e" : "#5f7d95"};border:2px solid #ffffff;box-shadow:0 0 0 1px rgba(95,125,149,.55)"></div>`
+                  }
+                  onUnavailable={() => setMapaIndisponivel(true)}
+                />
+              )}
+              <p className="mt-2 text-[12.5px] leading-relaxed text-[var(--dim)]">
+                Pontos = intervenções georreferenciadas; linhas = trechos de rede executados.
+                Perímetro oficial da área de atendimento: aguardando o arquivo
+                (GeoJSON/KML) — a estrutura de sobreposição já está pronta.
+              </p>
+
+              {mapaSelecionada ? (
+                <div className="mt-3 border border-[#cfe2f1] bg-[#eef5fa] px-4 py-3 dark:border-[var(--border)] dark:bg-[var(--surface2)]">
+                  <p className="font-medium">
+                    {mapaSelecionada.logradouro}
+                    {mapaSelecionada.numeroRef ? `, nº ${mapaSelecionada.numeroRef}` : ""}
+                    {mapaSelecionada.bairro ? ` · ${mapaSelecionada.bairro}` : ""}
+                  </p>
+                  <p className="mt-1 text-[13.5px] leading-relaxed text-[var(--dim)]">
+                    Matrícula {mapaSelecionada.matriculaSS || "—"} · {mapaSelecionada.tipoServico} ·{" "}
+                    {dataBr(mapaSelecionada.dataServico)} · equipe {mapaSelecionada.equipe || "—"} ·{" "}
+                    DN{fmt(mapaSelecionada.diametroMm, 0)} {mapaSelecionada.material} · {fmt(mapaSelecionada.trechoM)} m
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => { abrirFicha(mapaSelecionada); setExpandidoId(mapaSelecionada.id); setAba("registros"); }}
+                    className="mt-2.5 min-h-10 border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                  >
+                    Abrir ficha completa
+                  </button>
+                </div>
+              ) : null}
+            </div>
+
+            <aside aria-label="Cadastros sem localização" className="border border-[var(--border)] bg-[var(--surface2)]/40 p-3.5">
+              <h3 className="text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                Sem localização ({fichasSemGeo.length})
+              </h3>
+              {fichasSemGeo.length === 0 ? (
+                <p className="mt-2.5 text-[13px] leading-relaxed text-[var(--dim)]">
+                  Todos os cadastros salvos estão georreferenciados.
+                </p>
+              ) : (
+                <ul className="mt-2.5 space-y-2.5">
+                  {fichasSemGeo.map((f) => (
+                    <li key={f.id} className="border-b border-[var(--border)] pb-2.5 last:border-b-0 last:pb-0">
+                      <p className="text-[13.5px] font-medium">
+                        {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""}
+                      </p>
+                      <p className="text-[12.5px] text-[var(--dim)]">
+                        {f.bairro || "—"} · {f.tipoServico} · {dataBr(f.dataServico)}
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => { abrirFicha(f); setGeoModo("endereco"); setAba("dados"); }}
+                        className="mt-1.5 min-h-9 border border-[var(--border)] bg-transparent px-3 text-[13px] font-normal"
+                      >
+                        Georreferenciar
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </aside>
           </div>
         </section>
 
@@ -941,6 +1709,26 @@ export function App() {
               croqui explicativo com redes rotuladas DN+material, pontos A/B/A1/B1,
               legenda de peças com símbolos e as tabelas de pontos e peças.
               O cabeçalho já usa o novo logotipo da Embasa enviado.
+            </p>
+            <p>
+              <strong className="font-medium text-[var(--text)]">Exportar DXF (padrão Embasa):</strong>{" "}
+              gera o desenho parametrizado com os layers e cores do DWG oficial
+              (TUBOAGUA, TEXTOTUBOAGUA, LUVA, TE, REDUCAO, EIXO_DA_RUA, REDE_PROJ
+              tracejado, _QUADRAS/_LOTES/_CASAS…), blocos de peças com atributos
+              MATCHKEY (SICAR + nº da peça) e NUMERO, estilos ROMANS/EMBASA/ARIAL
+              e os textos da folha. Com georreferenciamento, sai em coordenadas
+              UTM SIRGAS2000 reais e encaixa na base da Embasa; sem, em
+              coordenadas locais (metros). No AutoCAD é só abrir e salvar como DWG.
+            </p>
+            <p>
+              <strong className="font-medium text-[var(--text)]">Georreferenciamento:</strong>{" "}
+              pela busca do endereço (OpenStreetMap/Nominatim) ou por coordenadas
+              informadas (UTM ou lat/lon, ex.: da matrícula no sistema da Embasa).
+              O entorno real (vias e edificações, via Overpass) faz o croqui
+              seguir o traçado verdadeiro da rua; o ponto pode ser ajustado
+              arrastando o marcador. Os cadastros georreferenciados aparecem no
+              Mapa da unidade (Salvador/Lauro de Freitas), prontos para sobrepor
+              o perímetro oficial quando o arquivo GeoJSON/KML for disponibilizado.
             </p>
             <p>
               Para a fase seguinte (mapa real da rede e coleta em campo), as bases
@@ -971,7 +1759,7 @@ function ResumoLista({ titulo, itens }: { titulo: string; itens: [string, { qtd:
             <div className="flex items-baseline justify-between gap-3 text-sm">
               <span className="font-semibold">{nome}</span>
               <span className="font-mono text-[13px] text-[var(--dim)]">
-                {v.qtd} vaz. · {fmt(v.metros)} m
+                {v.qtd} cad. · {fmt(v.metros)} m
               </span>
             </div>
             <div className="mt-1.5 h-px overflow-hidden bg-[var(--border)]">
@@ -1094,6 +1882,15 @@ function FolhaOficial({
         </div>
       </div>
 
+      <div className="mt-5 flex flex-wrap items-center gap-x-3 gap-y-1 border border-[#dbe7f1] bg-[#f2f8fc] px-4 py-3">
+        <span className="text-[10px] font-medium tracking-[0.22em] text-[#93a5b5] uppercase">
+          Tipo de serviço realizado
+        </span>
+        <span className="text-[16px] font-semibold tracking-wide text-[#33424f] uppercase">
+          {tipoEfetivo(form)}
+        </span>
+      </div>
+
       <TituloFolha icone="documento">Identificação do cadastro</TituloFolha>
       <div className="grid grid-cols-2 gap-0 md:grid-cols-4 [&>*]:-mt-px [&>*]:-ml-px">
         <CelulaFolha icone="empresa" rotulo="Empresa executora" valor={form.empreiteira} className="col-span-2" />
@@ -1130,6 +1927,23 @@ function FolhaOficial({
           Pontos A · B · A1 · B1
         </span>
       </div>
+      <p className="mt-2 text-[11.5px] leading-relaxed text-[#6b7c8c]">
+        {form.geoFonte && num(form.utmE) > 0 ? (
+          <>
+            Coordenada da intervenção:{" "}
+            <span className="font-mono font-medium text-[#43586c]">
+              E {fmtCoord(num(form.utmE))} · N {fmtCoord(num(form.utmN))} UTM SIRGAS2000 24S
+            </span>{" "}
+            (lat {form.geoLat} · lon {form.geoLon}) — fonte:{" "}
+            {form.geoFonte === "endereco"
+              ? "busca pelo endereço (OpenStreetMap)"
+              : "coordenadas informadas (matrícula/sistema Embasa)"}
+            {form.entorno ? "; via e edificações no traçado real (OpenStreetMap)." : "."}
+          </>
+        ) : (
+          "Sem georreferenciamento — croqui esquemático, sem escala."
+        )}
+      </p>
 
       <div className="grid gap-x-6 md:grid-cols-2">
         <div>
@@ -1168,6 +1982,13 @@ function FolhaOficial({
             <CelulaFolha icone="croqui" rotulo="Rede nova" valor={`DN${fmt(num(form.diametroMm), 0)} ${form.material}`} />
           </div>
         </div>
+      </div>
+
+      <TituloFolha icone="observacao">Observação do administrativo</TituloFolha>
+      <div className="border border-[#e6edf3] bg-[#fbfcfe] px-5 py-4">
+        <p className="text-[13.5px] leading-relaxed font-normal whitespace-pre-wrap text-[#43586c]">
+          {form.obsAdministrativo || "—"}
+        </p>
       </div>
 
       <TituloFolha icone="pontos">Pontos</TituloFolha>
@@ -1295,6 +2116,7 @@ footer { display: flex; justify-content: space-between; gap: 12px; border-top: 1
   <svg viewBox="0 0 150 14" width="132" height="12"><path d="M2 10 C 30 2, 55 14, 82 7 S 128 2, 148 8" fill="none" stroke="#a9c6dc" stroke-width="3" stroke-linecap="round"/></svg></div>
   <div><h1>Geoprocessamento — UMBO</h1><div class="sub">Controle de atualização cadastral de rede de água</div></div>
 </header>
+<div style="margin-top:18px;border:1px solid #dbe7f1;background:#f2f8fc;padding:10px 14px"><span style="font-size:10px;letter-spacing:3px;text-transform:uppercase;color:#93a5b5">Tipo de serviço realizado&nbsp;&nbsp;</span><strong style="font-size:16px;text-transform:uppercase;color:#33424f">${e(tipoEfetivo(form))}</strong></div>
 ${titulo("Identificação do cadastro")}
 <div class="grade">
 ${celula("Empresa executora", form.empreiteira, 2)}
@@ -1310,7 +2132,11 @@ ${celula("Folha nº", form.folhaNumero)}
 </div>
 ${titulo("Croqui da intervenção")}
 <div class="croqui">${svgCroqui}</div>
-<div class="legenda-croqui">Rede existente rotulada DN + material · trecho novo/substituído em destaque (${fmt(num(form.trechoM))} m) · círculo tracejado = área da intervenção · pontos A, B, A1, B1 identificados no desenho.</div>
+<div class="legenda-croqui">Rede existente rotulada DN + material · trecho novo/substituído em destaque (${fmt(num(form.trechoM))} m) · círculo tracejado = área da intervenção · pontos A, B, A1, B1 identificados no desenho.${
+    form.geoFonte && num(form.utmE) > 0
+      ? `<br>Coordenada da intervenção: E ${fmtCoord(num(form.utmE))} · N ${fmtCoord(num(form.utmN))} UTM SIRGAS2000 24S (lat ${e(form.geoLat)} · lon ${e(form.geoLon)}) — fonte: ${form.geoFonte === "endereco" ? "busca pelo endereço (OpenStreetMap)" : "coordenadas informadas (matrícula/sistema Embasa)"}.`
+      : "<br>Sem georreferenciamento — croqui esquemático, sem escala."
+  }</div>
 <div class="duas">
 <div>${titulo("Legenda — tipos de peça")}
 ${tabela(["Bloco", "Tipo de peça", "DN"], legendaPecas(form.pecasLista).map((p) => [simboloSvg(p.tipo), e(p.tipo), e(p.dn)]))}
@@ -1319,6 +2145,8 @@ ${tabela(["Bloco", "Tipo de peça", "DN"], legendaPecas(form.pecasLista).map((p)
 <div class="obs">${e(form.observacoes || "—")}</div>
 </div>
 </div>
+${titulo("Observação do administrativo")}
+<div class="obs" style="min-height:0;justify-content:flex-start;text-align:left;text-transform:none">${e(form.obsAdministrativo || "—")}</div>
 ${titulo("Pontos")}
 ${tabela(
     ["Nº peça", "Pontos", "Distância", "Coordenada", "Prof.", "Larg.", "Comp."],

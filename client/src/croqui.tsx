@@ -3,6 +3,14 @@
 // rotuladas ao longo do traçado (DN50PVC, DN100PVC...), trecho novo/
 // substituído em vermelho, símbolos de peças sobre a rede e grande círculo
 // preto destacando a área da intervenção. Sem escala.
+//
+// Quando a ficha está georreferenciada e há entorno real (OpenStreetMap),
+// o croqui desenha a via no traçado verdadeiro da rua — eixo, bordas e
+// edificações do entorno em coordenadas UTM — com a rede ao longo da via
+// e o marcador da intervenção arrastável para ajuste fino do ponto.
+
+import { useRef, type PointerEvent as ReactPointerEvent } from "react";
+import { caminhoAoLongoVia, larguraVia, trechoRede, type Entorno } from "./geo";
 
 export type LadoRua = "norte" | "centro" | "sul";
 
@@ -25,6 +33,12 @@ export interface CroquiData {
   redesExistentes: string;
   /** Tipos das peças da lista, desenhados como símbolos sobre o trecho novo. */
   pecasTipos: string[];
+  /** Entorno real (vias/edificações em UTM) quando georreferenciado. */
+  entorno?: Entorno | null;
+  /** Centro da intervenção [E, N] UTM, quando georreferenciado. */
+  centroUtm?: [number, number] | null;
+  /** Ajuste manual do ponto: deslocamento em metros (leste, norte). */
+  onMoverPonto?: (dxM: number, dyM: number) => void;
 }
 
 export function fmt(n: number, casas = 2): string {
@@ -129,7 +143,298 @@ export function SimboloPeca({ tipo, tamanho = 1 }: { tipo: string; tamanho?: num
   );
 }
 
+function CroquiGeo({ d }: { d: CroquiData }) {
+  const entorno = d.entorno as Entorno;
+  const centro = d.centroUtm as [number, number];
+  const redes = parseRedesExistentes(d.redesExistentes);
+  const rotuloNova = rotuloRede(`DN${fmt(d.diametroMm, 0)} ${d.material}`);
+  const trecho = trechoRede(entorno, centro, d.trechoM, d.ladoRua);
+  const { geo } = trecho;
+  const pecas = d.pecasTipos.filter(Boolean).slice(0, 8);
+
+  const S = 3.3; // px por metro (raio visível ~115 m)
+  const px = (p: [number, number]): [number, number] => [
+    400 + (p[0] - centro[0]) * S,
+    380 - (p[1] - centro[1]) * S,
+  ];
+  const caminho = (pontos: [number, number][]): string =>
+    pontos.map((p) => px(p).join(",")).join(" ");
+  const aoLongo = (base: [number, number], aoLongoM: number, lateralM: number): [number, number] => [
+    base[0] + geo.dir[0] * aoLongoM + geo.perp[0] * lateralM,
+    base[1] + geo.dir[1] * aoLongoM + geo.perp[1] * lateralM,
+  ];
+  const angSvg = -geo.anguloGraus;
+  const rotuloAoLongo = (pos: [number, number], textoRotulo: string, cor: string, tamanho = 17) => {
+    const [x, y] = px(pos);
+    return (
+      <g key={`${textoRotulo}-${x}-${y}`} transform={`rotate(${angSvg} ${x} ${y})`}>
+        <rect x={x - 58} y={y - tamanho} width="116" height={tamanho + 4} fill="#ffffff" opacity="0.88" />
+        <text x={x} y={y} fontSize={tamanho} fill={cor} textAnchor="middle" letterSpacing="0.5">
+          {textoRotulo}
+        </text>
+      </g>
+    );
+  };
+
+  const arrasto = useRef<{ x: number; y: number } | null>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const mover = (e: ReactPointerEvent) => {
+    if (!arrasto.current || !d.onMoverPonto || !svgRef.current) return;
+    const rect = svgRef.current.getBoundingClientRect();
+    const escalaTela = 800 / rect.width;
+    const dxPx = (e.clientX - arrasto.current.x) * escalaTela;
+    const dyPx = (e.clientY - arrasto.current.y) * escalaTela;
+    arrasto.current = { x: e.clientX, y: e.clientY };
+    d.onMoverPonto(dxPx / S, -dyPx / S);
+  };
+
+  const [centroPx, centroPy] = px(centro);
+  const [trechoCx, trechoCy] = px(trecho.centro);
+  const raioDestaque = Math.max(14, d.trechoM / 2 + 8) * S;
+
+  return (
+    <svg
+      ref={svgRef}
+      viewBox="0 0 800 760"
+      role="img"
+      aria-label={`Croqui georreferenciado da intervenção em ${d.logradouro || "logradouro não informado"}, rede nova ${rotuloNova}, via no traçado real`}
+      className="block h-auto w-full bg-white"
+      fontFamily="Arial, Helvetica, sans-serif"
+    >
+      <rect x="0" y="0" width="800" height="760" fill="#fdfbf7" />
+
+      {/* Edificações do entorno */}
+      {entorno.edificacoes.map((ed, i) => (
+        <polygon
+          key={`ed-${i}`}
+          points={caminho(ed.pontos)}
+          fill="#f1ead9"
+          stroke={AMARELO}
+          strokeWidth="1.1"
+        />
+      ))}
+
+      {/* Vias reais: bordas (casing) + leito + eixo */}
+      {entorno.vias.map((via, i) => (
+        <polyline
+          key={`via-borda-${i}`}
+          points={caminho(via.pontos)}
+          fill="none"
+          stroke="#cfc8b8"
+          strokeWidth={larguraVia(via.tipo) * S}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+      ))}
+      {entorno.vias.map((via, i) => (
+        <polyline
+          key={`via-leito-${i}`}
+          points={caminho(via.pontos)}
+          fill="none"
+          stroke="#ffffff"
+          strokeWidth={Math.max(1.5, (larguraVia(via.tipo) - 0.9) * S)}
+          strokeLinejoin="round"
+          strokeLinecap="round"
+        />
+      ))}
+      {entorno.vias.map((via, i) => (
+        <polyline
+          key={`via-eixo-${i}`}
+          points={caminho(via.pontos)}
+          fill="none"
+          stroke="#d9b3a8"
+          strokeWidth="1"
+          strokeDasharray="7 6"
+        />
+      ))}
+
+      {/* Nomes das ruas ao longo do traçado */}
+      {entorno.vias
+        .filter((via) => via.nome && via.pontos.length >= 2)
+        .map((via, vi) => {
+          let melhorI = 0;
+          let melhorComp = 0;
+          for (let i = 0; i + 1 < via.pontos.length; i++) {
+            const p1 = via.pontos[i] as [number, number];
+            const p2 = via.pontos[i + 1] as [number, number];
+            const comp = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]);
+            if (comp > melhorComp) {
+              melhorComp = comp;
+              melhorI = i;
+            }
+          }
+          if (melhorComp < 22) return null;
+          const p1 = via.pontos[melhorI] as [number, number];
+          const p2 = via.pontos[melhorI + 1] as [number, number];
+          const [mx, my] = px([(p1[0] + p2[0]) / 2, (p1[1] + p2[1]) / 2]);
+          let ang = (-Math.atan2(p2[1] - p1[1], p2[0] - p1[0]) * 180) / Math.PI;
+          if (ang > 90) ang -= 180;
+          if (ang < -90) ang += 180;
+          return (
+            <text
+              key={`nome-via-${vi}`}
+              x={mx}
+              y={my - 4}
+              fontSize="14.5"
+              letterSpacing="2.5"
+              fill={PRETO}
+              textAnchor="middle"
+              transform={`rotate(${ang} ${mx} ${my})`}
+            >
+              {via.nome.toUpperCase()}
+            </text>
+          );
+        })}
+
+      {/* Redes existentes seguindo a curva da via */}
+      {redes.map((rotulo, i) => {
+        const off = [-3.2, 3.2, -1.6, 1.6, 0][i] ?? 0;
+        return (
+          <g key={`${rotulo}-${i}`}>
+            <polyline
+              points={caminho(caminhoAoLongoVia(geo, -105, 105, off))}
+              fill="none"
+              stroke={i % 2 ? MAGENTA : AZUL}
+              strokeWidth="1.8"
+            />
+            {rotuloAoLongo(
+              caminhoAoLongoVia(geo, i % 2 === 0 ? -52 : 52, i % 2 === 0 ? -52 : 52, off + 1.6)[0] as [number, number],
+              rotulo,
+              AZUL,
+            )}
+          </g>
+        );
+      })}
+
+      {/* Rede nova: continuação + trecho substituído, na curva da via */}
+      {(() => {
+        const metade = Math.max(d.trechoM, 4) / 2;
+        return (
+          <g fill="none">
+            <polyline points={caminho(caminhoAoLongoVia(geo, -105, -metade, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
+            <polyline points={caminho(caminhoAoLongoVia(geo, metade, 105, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
+            <polyline points={caminho(trecho.caminho)} stroke={VERMELHO} strokeWidth="4" />
+            <polyline points={caminho(trecho.caminho)} stroke="#ffffff" strokeWidth="1.1" strokeDasharray="7 6" />
+          </g>
+        );
+      })()}
+      {rotuloAoLongo(aoLongo(trecho.centro, 0, 2.4), rotuloNova, AZUL, 18)}
+
+      {/* Símbolos das peças sobre o trecho */}
+      {pecas.map((tipo, i) => {
+        const t = pecas.length === 1 ? 0.5 : i / (pecas.length - 1);
+        const metade = Math.max(d.trechoM, 4) / 2;
+        const m = -metade + t * metade * 2;
+        const pos = caminhoAoLongoVia(geo, m, m, trecho.lateral)[0] as [number, number];
+        const [x, y] = px(pos);
+        return (
+          <g key={`${tipo}-${i}`} transform={`translate(${x} ${y}) rotate(${angSvg}) translate(-15 -10) scale(0.85)`}>
+            <rect x="-2" y="-2" width="40" height="28" fill="#ffffff" opacity="0.85" />
+            <SimboloPeca tipo={tipo} />
+          </g>
+        );
+      })}
+
+      {d.temRegistro
+        ? (() => {
+            const [x, y] = px(aoLongo(trecho.a, -7, 0));
+            return (
+              <g transform={`translate(${x - 18} ${y - 12})`}>
+                <SimboloPeca tipo="REGISTRO" />
+              </g>
+            );
+          })()
+        : null}
+      {d.temRamal
+        ? (() => {
+            const base = aoLongo(trecho.b, 7, 0);
+            const fim = aoLongo(base, 0, 8);
+            const [x1, y1] = px(base);
+            const [x2, y2] = px(fim);
+            return (
+              <g stroke={AZUL} strokeWidth="1.8">
+                <line x1={x1} y1={y1} x2={x2} y2={y2} />
+                <rect x={x2 - 10} y={y2 - 7} width="20" height="14" fill="#ffffff" />
+              </g>
+            );
+          })()
+        : null}
+
+      {/* Área da intervenção + pontos A/B/A1/B1 */}
+      <circle cx={trechoCx} cy={trechoCy} r={raioDestaque} fill="none" stroke={VERMELHO} strokeWidth="2.2" strokeDasharray="10 7" opacity="0.85" />
+      {(
+        [
+          [trecho.a, "A"],
+          [trecho.b, "B"],
+          [trecho.a1, "A1"],
+          [trecho.b1, "B1"],
+        ] as [[number, number], string][]
+      ).map(([pos, rotulo]) => {
+        const [x, y] = px(pos);
+        return (
+          <g key={rotulo}>
+            <circle cx={x} cy={y} r="13" fill="#ffffff" stroke={AZUL} strokeWidth="1.4" />
+            <text x={x} y={y + 4.5} textAnchor="middle" fontSize="12.5" fontWeight="600" fill="#43586c">
+              {rotulo}
+            </text>
+          </g>
+        );
+      })}
+
+      {/* Cota do trecho */}
+      {(() => {
+        const pos = aoLongo(trecho.centro, 0, -5.5);
+        const [x, y] = px(pos);
+        return (
+          <g transform={`rotate(${angSvg} ${x} ${y})`}>
+            <rect x={x - 88} y={y - 12} width="176" height="24" fill="#ffffff" stroke="#e3c4bc" strokeWidth="0.9" />
+            <text x={x} y={y + 4.5} textAnchor="middle" fontSize="13.5" fill="#9a4a3c">
+              {`${fmt(d.trechoM)} m substituídos`}
+            </text>
+          </g>
+        );
+      })()}
+
+      {/* Marcador da intervenção (arrastável p/ ajuste fino) */}
+      <g
+        transform={`translate(${centroPx} ${centroPy})`}
+        style={d.onMoverPonto ? { cursor: "grab", touchAction: "none" } : undefined}
+        onPointerDown={
+          d.onMoverPonto
+            ? (e) => {
+                arrasto.current = { x: e.clientX, y: e.clientY };
+                (e.target as Element).setPointerCapture(e.pointerId);
+              }
+            : undefined
+        }
+        onPointerMove={d.onMoverPonto ? mover : undefined}
+        onPointerUp={d.onMoverPonto ? () => { arrasto.current = null; } : undefined}
+        role={d.onMoverPonto ? "button" : undefined}
+        aria-label={d.onMoverPonto ? "Ponto da intervenção — arraste para ajustar a posição" : undefined}
+      >
+        <circle r="17" fill="transparent" />
+        <circle r="7" fill="#ffffff" stroke={VERMELHO} strokeWidth="2.2" />
+        <circle r="2.4" fill={VERMELHO} />
+      </g>
+
+      {/* Norte */}
+      <g transform="translate(742 64)">
+        <circle r="27" fill="#ffffff" stroke="#a8bfd2" strokeWidth="1" />
+        <polygon points="0,-20 7,7 0,1 -7,7" fill="#5f7d95" />
+        <polygon points="0,20 5,3 -5,3" fill="#d6e7f2" />
+        <text y="-34" textAnchor="middle" fontSize="14" fontWeight="600" fill="#5f7d95">N</text>
+      </g>
+      <text x="788" y="744" textAnchor="end" fontSize="11" fill="#9aa3ad" letterSpacing="1.5">
+        CROQUI GEORREFERENCIADO · UTM SIRGAS2000 24S · ENTORNO OPENSTREETMAP
+      </text>
+    </svg>
+  );
+}
+
 export function Croqui({ d }: { d: CroquiData }) {
+  if (d.entorno && d.centroUtm && d.entorno.vias.length > 0) {
+    return <CroquiGeo d={d} />;
+  }
   const redes = parseRedesExistentes(d.redesExistentes);
   const rotuloNova = rotuloRede(`DN${fmt(d.diametroMm, 0)} ${d.material}`);
   const leakX = 250 + (clamp(d.posicaoPct, 0, 100) / 100) * 320;

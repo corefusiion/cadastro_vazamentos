@@ -47,10 +47,30 @@ export const fichas = sqliteTable("fichas", {
   status: text("status", { enum: ["concluida", "em_andamento", "pendente_cadastro"] })
     .notNull()
     .default("concluida"),
+  tipoServico: text("tipo_servico").notNull().default("Correção de vazamento"),
+  obsAdministrativo: text("obs_administrativo").notNull().default(""),
+  // Georreferenciamento: fonte "" | "endereco" (Nominatim) | "informada"
+  geoFonte: text("geo_fonte").notNull().default(""),
+  geoLat: real("geo_lat").notNull().default(0),
+  geoLon: real("geo_lon").notNull().default(0),
+  utmE: real("utm_e").notNull().default(0),
+  utmN: real("utm_n").notNull().default(0),
+  // JSON do entorno real (vias/edificações OSM já em UTM): {vias, edificacoes}
+  entornoJson: text("entorno_json").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
   updatedAt: integer("updated_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// Cache das consultas ao OpenStreetMap (Nominatim/Overpass), por chave.
+export const geoCache = sqliteTable("geo_cache", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  chave: text("chave").notNull(),
+  payload: text("payload").notNull(),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),
 });

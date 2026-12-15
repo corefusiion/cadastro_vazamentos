@@ -173,6 +173,39 @@ const n6 = (v: number): string => {
   return s.includes(".") ? s.replace(/0+$/, "").replace(/\.$/, ".0") : s;
 };
 
+/**
+ * Tipo do valor conforme o código de grupo DXF (especificação oficial):
+ * códigos inteiros (flags, cores ACI, contagens...) DEVEM ser escritos
+ * sem casa decimal — "6.0" num código 70 é inválido e leitores como o
+ * AutoCAD podem recusar o arquivo ou abrir reparando. Códigos reais
+ * (coordenadas, ângulos, escalas) vão como decimais.
+ */
+function codigoInteiro(codigo: number): boolean {
+  return (
+    (codigo >= 60 && codigo <= 79) || // int16: flags, cores ACI, contagens
+    (codigo >= 90 && codigo <= 99) || // int32: nº de vértices etc.
+    (codigo >= 160 && codigo <= 169) || // int64
+    (codigo >= 170 && codigo <= 179) || // int16
+    (codigo >= 270 && codigo <= 289) || // int16
+    (codigo >= 290 && codigo <= 299) || // booleano (0/1)
+    (codigo >= 370 && codigo <= 389) || // int16: espessura de linha etc.
+    (codigo >= 400 && codigo <= 409) || // int16
+    (codigo >= 420 && codigo <= 429) || // int32: cor verdadeira
+    (codigo >= 440 && codigo <= 459) || // int32/long: transparência etc.
+    (codigo >= 1060 && codigo <= 1071) // XDATA int16/int32
+  );
+}
+
+function codigoReal(codigo: number): boolean {
+  return (
+    (codigo >= 10 && codigo <= 59) || // coordenadas, raios, ângulos
+    (codigo >= 110 && codigo <= 149) ||
+    (codigo >= 210 && codigo <= 239) || // direção de extrusão
+    (codigo >= 460 && codigo <= 469) ||
+    (codigo >= 1010 && codigo <= 1059) // XDATA real
+  );
+}
+
 type Par = [number, string | number];
 
 class DxfBuilder {
@@ -189,7 +222,14 @@ class DxfBuilder {
 
   par(codigo: number, valor: string | number): void {
     this.linhas.push(String(codigo).padStart(3, " "));
-    this.linhas.push(typeof valor === "number" ? n6(valor) : esc(valor));
+    if (typeof valor !== "number") {
+      this.linhas.push(esc(valor));
+    } else if (codigoInteiro(codigo)) {
+      // Inteiro sem casa decimal, como manda a especificação do DXF.
+      this.linhas.push(String(Math.trunc(valor)));
+    } else {
+      this.linhas.push(n6(valor));
+    }
   }
 
   pares(...ps: Par[]): void {
@@ -871,11 +911,30 @@ export function validarDxf(dxf: string): { ok: boolean; erros: string[]; entidad
   let seqends = 0;
   const layersDeclarados = new Set<string>();
   const layersUsados = new Set<string>();
+  let inteirosInvalidos = 0;
+  let primeiroInteiroInvalido = "";
+  let reaisInvalidos = 0;
+  let primeiroRealInvalido = "";
   for (let i = 0; i < pares.length; i++) {
     const [codigo, valor] = pares[i] as [string, string];
     if (!/^-?\d+$/.test(codigo)) {
       erros.push(`Código inválido na linha ${i * 2 + 1}: "${codigo}"`);
       break;
+    }
+    // Valor decimal em código inteiro (ex.: "6.0" no código 70) é erro de
+    // formatação: leitores CAD precisam recuperar ou recusam o arquivo.
+    const codigoNum = Number(codigo);
+    if (codigoInteiro(codigoNum) && !/^-?\d+$/.test(valor.trim())) {
+      inteirosInvalidos++;
+      if (!primeiroInteiroInvalido) {
+        primeiroInteiroInvalido = `código ${codigo} com valor "${valor}" na linha ${i * 2 + 2}`;
+      }
+    }
+    if (codigoReal(codigoNum) && !/^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(valor.trim())) {
+      reaisInvalidos++;
+      if (!primeiroRealInvalido) {
+        primeiroRealInvalido = `código ${codigo} com valor "${valor}" na linha ${i * 2 + 2}`;
+      }
     }
     if (codigo === "0" && valor === "SECTION") {
       const nome = pares[i + 1]?.[1] ?? "";
@@ -907,6 +966,16 @@ export function validarDxf(dxf: string): { ok: boolean; erros: string[]; entidad
   if (inserts !== seqends) erros.push(`INSERTs (${inserts}) sem SEQEND correspondente (${seqends}).`);
   for (const layer of layersUsados) {
     if (!layersDeclarados.has(layer)) erros.push(`Layer usado e não declarado: ${layer}`);
+  }
+  if (inteirosInvalidos > 0) {
+    erros.push(
+      `${inteirosInvalidos} valor(es) decimal(is) em código de grupo inteiro (primeiro: ${primeiroInteiroInvalido}).`,
+    );
+  }
+  if (reaisInvalidos > 0) {
+    erros.push(
+      `${reaisInvalidos} valor(es) não numérico(s) em código de grupo real (primeiro: ${primeiroRealInvalido}).`,
+    );
   }
   if (!dxf.includes("AC1015")) erros.push("Versão AC1015 não declarada.");
   if (!dxf.includes("MATCHKEY")) erros.push("Atributo MATCHKEY ausente.");

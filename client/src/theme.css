@@ -76,8 +76,13 @@
   }
 }
 
+@page {
+  size: A4 portrait;
+  margin: 12mm;
+}
+
 @media print {
   body { background: #fff; }
   .no-print { display: none !important; }
-  .ficha-folha { box-shadow: none !important; margin: 0 !important; width: 100% !important; }
+  .ficha-folha { box-shadow: none !important; margin: 0 !important; width: 100% !important; border: none !important; padding: 0 !important; }
 }

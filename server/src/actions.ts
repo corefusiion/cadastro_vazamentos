@@ -2,6 +2,24 @@ import { defineAction, z, type ActionsModule } from "@hatch/space-sdk";
 import { desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
 
+const pecaSchema = z.object({
+  tipo: z.string().trim().max(40).default(""),
+  dn: z.string().trim().max(20).default(""),
+  material: z.string().trim().max(40).default(""),
+  pavimento: z.string().trim().max(40).default(""),
+  referencia: z.string().trim().max(80).default(""),
+});
+
+const pontoSchema = z.object({
+  numeroPeca: z.string().trim().max(20).default(""),
+  pontos: z.string().trim().max(40).default(""),
+  distancia: z.string().trim().max(30).default(""),
+  coordenada: z.string().trim().max(60).default(""),
+  prof: z.string().trim().max(20).default(""),
+  larg: z.string().trim().max(20).default(""),
+  comp: z.string().trim().max(20).default(""),
+});
+
 const fichaFields = {
   protocolo: z.string().trim().max(60).default(""),
   dataServico: z.string().trim().max(10).default(""),
@@ -32,6 +50,16 @@ const fichaFields = {
   pecas: z.string().trim().max(500).default(""),
   observacoes: z.string().trim().max(1000).default(""),
   status: z.enum(["concluida", "em_andamento", "pendente_cadastro"]),
+  // Folha oficial Embasa (Geoprocessamento – UMBO)
+  zona: z.string().trim().max(40).default(""),
+  numeroCroqui: z.string().trim().max(40).default(""),
+  matriculaSS: z.string().trim().max(80).default(""),
+  numeroSicar: z.string().trim().max(40).default(""),
+  folhaNumero: z.string().trim().max(40).default(""),
+  escala: z.string().trim().max(40).default("SEM ESCALA"),
+  redesExistentes: z.string().trim().max(300).default(""),
+  pecasLista: z.array(pecaSchema).max(40).default([]),
+  pontos: z.array(pontoSchema).max(40).default([]),
 };
 
 const fichaOut = z.object({
@@ -65,10 +93,29 @@ const fichaOut = z.object({
   pecas: z.string(),
   observacoes: z.string(),
   status: z.enum(["concluida", "em_andamento", "pendente_cadastro"]),
+  zona: z.string(),
+  numeroCroqui: z.string(),
+  matriculaSS: z.string(),
+  numeroSicar: z.string(),
+  folhaNumero: z.string(),
+  escala: z.string(),
+  redesExistentes: z.string(),
+  pecasLista: z.array(pecaSchema),
+  pontos: z.array(pontoSchema),
   updatedAt: z.string(),
 });
 
 type FichaRow = typeof schema.fichas.$inferSelect;
+
+function parseLista<T>(json: string, item: z.ZodType<T>): T[] {
+  try {
+    const parsed: unknown = JSON.parse(json);
+    const result = z.array(item).safeParse(parsed);
+    return result.success ? result.data : [];
+  } catch {
+    return [];
+  }
+}
 
 function toOut(row: FichaRow): z.infer<typeof fichaOut> {
   return {
@@ -102,6 +149,15 @@ function toOut(row: FichaRow): z.infer<typeof fichaOut> {
     pecas: row.pecas,
     observacoes: row.observacoes,
     status: row.status,
+    zona: row.zona,
+    numeroCroqui: row.numeroCroqui,
+    matriculaSS: row.matriculaSS,
+    numeroSicar: row.numeroSicar,
+    folhaNumero: row.folhaNumero,
+    escala: row.escala,
+    redesExistentes: row.redesExistentes,
+    pecasLista: parseLista(row.pecasLista, pecaSchema),
+    pontos: parseLista(row.pontos, pontoSchema),
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -124,12 +180,17 @@ export const Actions = {
 
   saveFicha: defineAction({
     description:
-      "Salva uma ficha de correção de vazamento (cria uma nova ou atualiza a existente quando o id é informado).",
+      "Salva uma ficha de correção de vazamento no padrão Embasa (cria uma nova ou atualiza a existente quando o id é informado).",
     request: z.object({ id: z.number().int().positive().nullable(), ...fichaFields }),
     response: z.object({ ficha: fichaOut }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const { id, ...values } = args;
+      const { id, pecasLista, pontos, ...rest } = args;
+      const values = {
+        ...rest,
+        pecasLista: JSON.stringify(pecasLista),
+        pontos: JSON.stringify(pontos),
+      };
       const now = new Date();
       let row: FichaRow | undefined;
       if (id === null) {

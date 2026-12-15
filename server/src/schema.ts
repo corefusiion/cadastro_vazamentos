@@ -32,6 +32,18 @@ export const fichas = sqliteTable("fichas", {
   temRamal: integer("tem_ramal", { mode: "boolean" }).notNull().default(false),
   pecas: text("pecas").notNull().default(""),
   observacoes: text("observacoes").notNull().default(""),
+  // Campos da folha oficial Embasa (Geoprocessamento – UMBO)
+  zona: text("zona").notNull().default(""),
+  numeroCroqui: text("numero_croqui").notNull().default(""),
+  matriculaSS: text("matricula_ss").notNull().default(""),
+  numeroSicar: text("numero_sicar").notNull().default(""),
+  folhaNumero: text("folha_numero").notNull().default(""),
+  escala: text("escala").notNull().default("SEM ESCALA"),
+  redesExistentes: text("redes_existentes").notNull().default(""),
+  // JSON: lista de peças [{tipo, dn, material, pavimento, referencia}]
+  pecasLista: text("pecas_lista").notNull().default("[]"),
+  // JSON: pontos [{numeroPeca, pontos, distancia, coordenada, prof, larg, comp}]
+  pontos: text("pontos").notNull().default("[]"),
   status: text("status", { enum: ["concluida", "em_andamento", "pendente_cadastro"] })
     .notNull()
     .default("concluida"),

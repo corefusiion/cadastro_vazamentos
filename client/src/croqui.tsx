@@ -1,7 +1,8 @@
-// Croqui técnico esquemático (sem escala) desenhado em SVG a partir dos
-// dados da ficha: rua, calçadas, lotes, rede de água com diâmetro, trecho
-// substituído, escavação hachurada, ponto do vazamento, registro, ramal e
-// cotas. Atualiza ao vivo conforme o formulário muda.
+// Croqui no padrão da folha oficial Embasa (Geoprocessamento – UMBO):
+// lotes/quadras em amarelo claro, redes existentes em linhas azuis/magenta
+// rotuladas ao longo do traçado (DN50PVC, DN100PVC...), trecho novo/
+// substituído em vermelho, símbolos de peças sobre a rede e grande círculo
+// preto destacando a área da intervenção. Sem escala.
 
 export type LadoRua = "norte" | "centro" | "sul";
 
@@ -20,6 +21,10 @@ export interface CroquiData {
   norte: string;
   temRegistro: boolean;
   temRamal: boolean;
+  /** Redes existentes separadas por ";", ex.: "DN50 PVC; DN100 PVC; DN150 VINILFER" */
+  redesExistentes: string;
+  /** Tipos das peças da lista, desenhados como símbolos sobre o trecho novo. */
+  pecasTipos: string[];
 }
 
 export function fmt(n: number, casas = 2): string {
@@ -32,316 +37,307 @@ export function fmt(n: number, casas = 2): string {
 
 const clamp = (v: number, min: number, max: number) => Math.min(max, Math.max(min, v));
 
-const NORTE_DEG: Record<string, number> = {
-  N: 0, NE: 45, L: 90, SE: 135, S: 180, SO: 225, O: 270, NO: 315,
-};
+const AZUL = "#5f7d95";
+const MAGENTA = "#a8bfd2";
+const VERMELHO = "#c25e4e";
+const AMARELO = "#ddd2b8";
+const PRETO = "#8a94a0";
 
-// Paleta clean: azul bebê fraquinho, bege e linhas finas com pouca opacidade.
-const AZUL = "#8fb8d4";
-const AZUL_ESC = "#6e8ca3";
-const BEGE = "#c49a78";
-const CINZA = "#a3abb4";
+/** "DN50 PVC" -> "DN50PVC"; "50 PVC" -> "DN50PVC" */
+export function rotuloRede(texto: string): string {
+  const limpo = texto.trim().toUpperCase().replace(/\s+/g, "");
+  if (!limpo) return "";
+  return limpo.startsWith("DN") ? limpo : `DN${limpo}`;
+}
+
+export function parseRedesExistentes(texto: string): string[] {
+  return texto
+    .split(/[;\n]/)
+    .map((s) => rotuloRede(s))
+    .filter(Boolean)
+    .slice(0, 5);
+}
+
+/** Símbolo (bloco) de uma peça, como na legenda do modelo. Caixa 36×24. */
+export function SimboloPeca({ tipo, tamanho = 1 }: { tipo: string; tamanho?: number }) {
+  const t = tipo.trim().toUpperCase();
+  const w = 36 * tamanho;
+  const h = 24 * tamanho;
+  const comum = {
+    width: w,
+    height: h,
+    viewBox: "0 0 36 24",
+    "aria-hidden": true as const,
+    className: "inline-block shrink-0",
+  };
+  if (t.startsWith("LUVA")) {
+    return (
+      <svg {...comum}>
+        <path d="M15 3 A9 9 0 1 0 15 21" fill="none" stroke={AZUL} strokeWidth="1.8" />
+        <path d="M21 3 A9 9 0 1 1 21 21" fill="none" stroke={AZUL} strokeWidth="1.8" />
+      </svg>
+    );
+  }
+  if (t.startsWith("ADAPTADOR")) {
+    return (
+      <svg {...comum}>
+        <line x1="1" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="1.6" />
+        <rect x="12" y="8" width="12" height="8" fill={AZUL} />
+      </svg>
+    );
+  }
+  if (t.startsWith("REDU")) {
+    return (
+      <svg {...comum}>
+        <line x1="1" y1="12" x2="8" y2="12" stroke={AZUL} strokeWidth="1.4" />
+        <polygon points="8,3 8,21 28,12" fill="none" stroke={AZUL} strokeWidth="1.8" />
+        <line x1="28" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="1.4" />
+      </svg>
+    );
+  }
+  if (t.startsWith("TÊ") || t.startsWith("TE")) {
+    return (
+      <svg {...comum}>
+        <line x1="2" y1="9" x2="34" y2="9" stroke={AZUL} strokeWidth="1.8" />
+        <line x1="18" y1="9" x2="18" y2="20" stroke={AZUL} strokeWidth="1.8" />
+        <path d="M12 21 A6 4 0 0 1 24 21" fill="none" stroke={AZUL} strokeWidth="1.5" />
+        <path d="M4 4 A5 5 0 0 1 4 14" fill="none" stroke={AZUL} strokeWidth="1.4" />
+        <path d="M32 4 A5 5 0 0 0 32 14" fill="none" stroke={AZUL} strokeWidth="1.4" />
+      </svg>
+    );
+  }
+  if (t.startsWith("TUBO")) {
+    return (
+      <svg {...comum}>
+        <line x1="1" y1="12" x2="35" y2="12" stroke={AZUL} strokeWidth="2" />
+      </svg>
+    );
+  }
+  if (t.startsWith("REGISTRO") || t.startsWith("VÁLVULA") || t.startsWith("VALVULA")) {
+    return (
+      <svg {...comum}>
+        <circle cx="18" cy="12" r="8" fill="#fff" stroke={AZUL} strokeWidth="1.6" />
+        <path d="M12 7 L24 17 L24 7 L12 17 Z" fill="none" stroke={AZUL} strokeWidth="1.2" />
+      </svg>
+    );
+  }
+  return (
+    <svg {...comum}>
+      <circle cx="18" cy="12" r="6" fill="#fff" stroke={AZUL} strokeWidth="1.6" />
+      <circle cx="18" cy="12" r="1.8" fill={AZUL} />
+    </svg>
+  );
+}
 
 export function Croqui({ d }: { d: CroquiData }) {
-  const redeY = d.ladoRua === "norte" ? 232 : d.ladoRua === "sul" ? 328 : 280;
-  const meioFioY = d.ladoRua === "sul" ? 356 : 204;
-  const leakX = 230 + (clamp(d.posicaoPct, 0, 100) / 100) * 500;
-  const escW = clamp(d.escCompM * 52, 70, 250);
-  const escH = clamp(d.escLargM * 52, 52, 145);
-  const trechoPx = clamp(d.trechoM * 52, 34, 330);
-  const cotaTrechoY = d.ladoRua === "sul" ? redeY + 62 : redeY - 62;
-  const registroX = Math.max(196, leakX - escW / 2 - 74);
-  const ramalX = leakX + 44;
-  const ramalDir = d.ladoRua === "sul" ? 1 : -1;
-  const ramalFimY = redeY + ramalDir * (d.ladoRua === "centro" ? 112 : 64);
-  const rotuloRedeX = leakX > 470 ? 292 : 648;
-  const cotaAfastX = clamp(leakX + escW / 2 + 40, 240, 772);
-  const norteDeg = NORTE_DEG[d.norte] ?? 0;
+  const redes = parseRedesExistentes(d.redesExistentes);
+  const rotuloNova = rotuloRede(`DN${fmt(d.diametroMm, 0)} ${d.material}`);
+  const leakX = 250 + (clamp(d.posicaoPct, 0, 100) / 100) * 320;
+  const redeY = d.ladoRua === "norte" ? 348 : d.ladoRua === "sul" ? 412 : 380;
+  const trechoPx = clamp(d.trechoM * 13, 110, 430);
+  const trechoIni = clamp(leakX - trechoPx / 2, 120, 700);
+  const trechoFim = clamp(leakX + trechoPx / 2, 140, 760);
+  const pecas = d.pecasTipos.filter(Boolean).slice(0, 8);
 
-  const lotesTopo = [196, 308, 420, 532, 644];
-  const loteRefIdx = clamp(Math.round((leakX - 244) / 112), 0, 4);
+  // Posições (y) das redes existentes dentro da via (320–440)
+  const offsets = [334, 352, 408, 426, 380];
+  const cores = [AZUL, MAGENTA, AZUL, MAGENTA, AZUL];
+
+  const lotesTopoX = [-60, 90, 240, 390, 540, 690];
+  const lotesBaixoX = [-40, 120, 280, 440, 600];
 
   return (
     <svg
-      viewBox="0 0 800 540"
+      viewBox="0 0 800 760"
       role="img"
-      aria-label={`Croqui esquemático da correção de vazamento em ${d.logradouro || "logradouro não informado"}, rede ${d.material} de ${d.diametroMm} milímetros`}
-      className="block h-auto w-full"
-      fontFamily="'Archivo', system-ui, sans-serif"
+      aria-label={`Croqui da intervenção em ${d.logradouro || "logradouro não informado"}, rede nova ${rotuloNova}`}
+      className="block h-auto w-full bg-white"
+      fontFamily="Arial, Helvetica, sans-serif"
     >
-      <defs>
-        <pattern id="hachura" width="9" height="9" patternTransform="rotate(45)" patternUnits="userSpaceOnUse">
-          <rect width="9" height="9" fill="#faf5ec" />
-          <line x1="0" y1="0" x2="0" y2="9" stroke={BEGE} strokeWidth="1" opacity="0.45" />
-        </pattern>
-        <pattern id="grade" width="25" height="25" patternUnits="userSpaceOnUse">
-          <path d="M25 0H0V25" fill="none" stroke="#e9e2d2" strokeWidth="0.6" opacity="0.6" />
-        </pattern>
-        <marker id="seta" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-          <path d="M0 0L10 5L0 10z" fill={AZUL_ESC} />
-        </marker>
-        <marker id="setaLaranja" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-          <path d="M0 0L10 5L0 10z" fill={BEGE} />
-        </marker>
-      </defs>
-
-      <rect x="0" y="0" width="800" height="540" fill="#fffefa" />
-      <rect x="0" y="0" width="800" height="540" fill="url(#grade)" />
-
-      {/* Lotes / edificações */}
-      {lotesTopo.map((x, i) => {
-        const ref = d.ladoRua !== "sul" && i === loteRefIdx;
-        return (
-          <g key={`topo-${x}`}>
-            <rect x={x} y="44" width="100" height="112" fill={ref ? "#e8f1f8" : "#f7f2e7"} stroke={ref ? AZUL : "#ddd4c0"} strokeWidth={ref ? 1.2 : 0.8} />
-            <rect x={x + 16} y="62" width="68" height="62" fill="none" stroke="#cfc5ad" strokeWidth="0.8" />
-            <path d={`M${x + 16} 62 L${x + 50} 40 L${x + 84} 62`} fill="none" stroke="#cfc5ad" strokeWidth="0.8" transform="translate(0 22)" />
-            <text x={x + 50} y="146" textAnchor="middle" fontSize="11" fill={CINZA} letterSpacing="2">
-              {ref && d.numeroRef ? `Nº ${d.numeroRef}` : "LOTE"}
-            </text>
+      <rect x="0" y="0" width="800" height="760" fill="#ffffff" />
+      <g transform="rotate(-16 400 380)">
+        {/* Lotes / quadras (amarelo claro) */}
+        {lotesTopoX.map((x, i) => (
+          <g key={`lt-${x}`} stroke={AMARELO} fill="none" strokeWidth="1.4">
+            <rect x={x} y={i % 2 ? 60 : 30} width="148" height={i % 2 ? 258 : 288} />
+            <rect x={x + 22} y={(i % 2 ? 60 : 30) + 34} width="104" height="120" strokeWidth="1.1" />
+            <path d={`M${x + 22} ${(i % 2 ? 60 : 30) + 190} L${x + 126} ${(i % 2 ? 60 : 30) + 190} L${x + 126} ${(i % 2 ? 60 : 30) + 250}`} strokeWidth="1.1" />
           </g>
-        );
-      })}
-      {lotesTopo.map((x, i) => {
-        const ref = d.ladoRua === "sul" && i === loteRefIdx;
-        return (
-          <g key={`baixo-${x}`}>
-            <rect x={x} y="404" width="100" height="104" fill={ref ? "#e8f1f8" : "#f7f2e7"} stroke={ref ? AZUL : "#ddd4c0"} strokeWidth={ref ? 1.2 : 0.8} />
-            <rect x={x + 16} y="424" width="68" height="56" fill="none" stroke="#cfc5ad" strokeWidth="0.8" />
-            <text x={x + 50} y="498" textAnchor="middle" fontSize="11" fill={CINZA} letterSpacing="2">
-              {ref && d.numeroRef ? `Nº ${d.numeroRef}` : "LOTE"}
-            </text>
+        ))}
+        {lotesBaixoX.map((x, i) => (
+          <g key={`lb-${x}`} stroke={AMARELO} fill="none" strokeWidth="1.4">
+            <rect x={x} y="442" width="158" height={i % 2 ? 250 : 288} />
+            <rect x={x + 26} y="486" width="106" height="116" strokeWidth="1.1" />
+            <path d={`M${x + 26} 640 L${x + 132} 640 L${x + 132} 700`} strokeWidth="1.1" />
           </g>
-        );
-      })}
+        ))}
+        {/* Divisas de lotes em preto fino, como no modelo */}
+        {[-20, 160, 330, 500, 670].map((x) => (
+          <line key={`dt-${x}`} x1={x} y1="20" x2={x - 40} y2="318" stroke={PRETO} strokeWidth="1" />
+        ))}
+        {[60, 240, 420, 600].map((x) => (
+          <line key={`db-${x}`} x1={x} y1="442" x2={x + 46} y2="740" stroke={PRETO} strokeWidth="1" />
+        ))}
 
-      {/* Rua transversal */}
-      <rect x="84" y="0" width="80" height="540" fill="#ede6d7" />
-      <line x1="124" y1="0" x2="124" y2="540" stroke="#fffefa" strokeWidth="1" strokeDasharray="16 12" opacity="0.8" />
-      <line x1="84" y1="0" x2="84" y2="540" stroke="#d3c9b2" strokeWidth="1" />
-      <line x1="164" y1="0" x2="164" y2="540" stroke="#d3c9b2" strokeWidth="1" />
-      {d.transversal ? (
-        <text x="116" y="486" fontSize="13" fontWeight="500" fill="#9a9181" letterSpacing="1.5" transform="rotate(-90 116 486)" textAnchor="middle">
-          {d.transversal.toUpperCase()}
-        </text>
-      ) : null}
-
-      {/* Calçadas e leito da rua principal */}
-      <rect x="164" y="168" width="636" height="36" fill="#f3eee2" />
-      <rect x="164" y="356" width="636" height="36" fill="#f3eee2" />
-      <rect x="164" y="204" width="636" height="152" fill="#eae3d3" />
-      <rect x="0" y="204" width="84" height="152" fill="#eae3d3" />
-      <line x1="164" y1="204" x2="800" y2="204" stroke="#c9bda0" strokeWidth="0.9" />
-      <line x1="164" y1="356" x2="800" y2="356" stroke="#c9bda0" strokeWidth="0.9" />
-      <line x1="164" y1="168" x2="800" y2="168" stroke="#ddd4c0" strokeWidth="0.8" />
-      <line x1="164" y1="392" x2="800" y2="392" stroke="#ddd4c0" strokeWidth="0.8" />
-      {/* juntas da calçada */}
-      {[280, 392, 504, 616, 728].map((x) => (
-        <g key={x} stroke="#e2dac8" strokeWidth="0.8">
-          <line x1={x} y1="168" x2={x} y2="204" />
-          <line x1={x} y1="356" x2={x} y2="392" />
-        </g>
-      ))}
-      {/* eixo da rua */}
-      <line x1="164" y1="280" x2="800" y2="280" stroke="#fffefa" strokeWidth="2" strokeDasharray="22 16" opacity={d.ladoRua === "centro" ? 0.35 : 0.9} />
-      <text x="492" y={d.ladoRua === "sul" ? 246 : 340} textAnchor="middle" fontSize="16" fontWeight="500" fill="#a29883" letterSpacing="3">
-        {(d.logradouro || "LOGRADOURO").toUpperCase()}
-      </text>
-
-      {/* Rede de água existente */}
-      <line x1="176" y1={redeY} x2="788" y2={redeY} stroke={AZUL} strokeWidth="3.2" strokeLinecap="round" />
-      <line x1="176" y1={redeY} x2="788" y2={redeY} stroke="#d6e7f2" strokeWidth="0.9" strokeDasharray="2 10" strokeLinecap="round" />
-      {/* nós da rede */}
-      {[196, 776].map((x) => (
-        <g key={x}>
-          <circle cx={x} cy={redeY} r="8" fill="#ffffff" stroke={AZUL} strokeWidth="0.9" />
-          <circle cx={x} cy={redeY} r="2.6" fill={AZUL} />
-        </g>
-      ))}
-
-      {/* Ramal predial */}
-      {d.temRamal ? (
-        <g>
-          <line x1={ramalX} y1={redeY} x2={ramalX} y2={ramalFimY} stroke={AZUL} strokeWidth="2" />
-          <circle cx={ramalX} cy={redeY} r="6" fill="#ffffff" stroke={AZUL} strokeWidth="1.3" />
-          <rect x={ramalX - 11} y={ramalFimY + (ramalDir < 0 ? -12 : 2)} width="22" height="12" fill="#ffffff" stroke={AZUL} strokeWidth="1.1" />
+        {/* Rua transversal */}
+        <rect x="96" y="-40" width="74" height="840" fill="#ffffff" />
+        <line x1="96" y1="-40" x2="96" y2="800" stroke={PRETO} strokeWidth="1.3" />
+        <line x1="170" y1="-40" x2="170" y2="800" stroke={PRETO} strokeWidth="1.3" />
+        {d.transversal ? (
           <text
-            x={ramalX + 14}
-            y={(redeY + ramalFimY) / 2}
-            fontSize="11"
-            fontWeight="500"
-            fill={AZUL_ESC}
+            x="140"
+            y="640"
+            fontSize="17"
+            letterSpacing="4"
+            fill={PRETO}
             textAnchor="middle"
-            transform={`rotate(-90 ${ramalX + 14} ${(redeY + ramalFimY) / 2})`}
+            transform="rotate(-90 140 640)"
           >
-            ramal / hidrômetro
+            {d.transversal.toUpperCase()}
           </text>
-        </g>
-      ) : null}
+        ) : null}
 
-      {/* Registro / válvula */}
-      {d.temRegistro ? (
-        <g>
-          <circle cx={registroX} cy={redeY} r="15" fill="#ffffff" stroke={AZUL_ESC} strokeWidth="0.9" />
-          <path
-            d={`M${registroX - 10} ${redeY - 8} L${registroX + 10} ${redeY + 8} L${registroX + 10} ${redeY - 8} L${registroX - 10} ${redeY + 8} Z`}
-            fill="none" stroke={AZUL_ESC} strokeWidth="1.1"
-          />
-          <text x={registroX} y={redeY + (d.ladoRua === "sul" ? -24 : 34)} textAnchor="middle" fontSize="11" fontWeight="500" fill={AZUL_ESC}>
-            registro
-          </text>
-        </g>
-      ) : null}
+        {/* Via principal: meios-fios */}
+        <rect x="-120" y="320" width="1040" height="120" fill="#ffffff" />
+        <line x1="-120" y1="320" x2="920" y2="320" stroke={PRETO} strokeWidth="1.4" />
+        <line x1="-120" y1="440" x2="920" y2="440" stroke={PRETO} strokeWidth="1.4" />
 
-      {/* Escavação */}
-      <rect
-        x={leakX - escW / 2} y={redeY - escH / 2} width={escW} height={escH}
-        fill="url(#hachura)" stroke={BEGE} strokeWidth="0.9" strokeDasharray="8 5"
-      />
-      {/* Trecho substituído */}
-      <line
-        x1={leakX - trechoPx / 2} y1={redeY} x2={leakX + trechoPx / 2} y2={redeY}
-        stroke={BEGE} strokeWidth="6.5" strokeLinecap="round" opacity="0.85"
-      />
-      <line
-        x1={leakX - trechoPx / 2} y1={redeY} x2={leakX + trechoPx / 2} y2={redeY}
-        stroke="#fffefa" strokeWidth="0.9" strokeDasharray="8 6"
-      />
-      {/* luvas nas extremidades do trecho */}
-      {[leakX - trechoPx / 2, leakX + trechoPx / 2].map((x) => (
-        <rect key={x} x={x - 5} y={redeY - 11} width="10" height="22" fill="#ffffff" stroke={BEGE} strokeWidth="1.3" />
-      ))}
+        {/* Nome da rua ao longo da via */}
+        <text x="560" y="392" fontSize="20" letterSpacing="7" fill={PRETO} textAnchor="middle">
+          {(d.logradouro || "LOGRADOURO").toUpperCase()}
+          {d.numeroRef ? `, ${d.numeroRef}` : ""}
+        </text>
 
-      {/* Ponto do vazamento */}
-      <g>
-        {[0, 45, 90, 135, 180, 225, 270, 315].map((deg) => {
-          const rad = (deg * Math.PI) / 180;
+        {/* Redes existentes (azul/magenta) com rótulo DN+material */}
+        {redes.map((rotulo, i) => {
+          const y = offsets[i] ?? 380;
+          const cor = cores[i] ?? AZUL;
+          const labelX = i % 2 === 0 ? 300 : 640;
           return (
-            <line
-              key={deg}
-              x1={leakX + Math.cos(rad) * 17} y1={redeY + Math.sin(rad) * 17}
-              x2={leakX + Math.cos(rad) * 26} y2={redeY + Math.sin(rad) * 26}
-              stroke={BEGE} strokeWidth="1" strokeLinecap="round"
-            />
+            <g key={`${rotulo}-${i}`}>
+              <line x1="-100" y1={y} x2="900" y2={y} stroke={cor} strokeWidth="1.8" />
+              <rect x={labelX - 62} y={y - 24} width="124" height="22" fill="#ffffff" opacity="0.85" />
+              <text x={labelX} y={y - 7} fontSize="19" fill={AZUL} textAnchor="middle" letterSpacing="0.5">
+                {rotulo}
+              </text>
+            </g>
           );
         })}
-        <circle cx={leakX} cy={redeY} r="15" fill="#ffffff" stroke={BEGE} strokeWidth="1.8" />
-        <path d={`M${leakX - 7} ${redeY - 7} L${leakX + 7} ${redeY + 7} M${leakX + 7} ${redeY - 7} L${leakX - 7} ${redeY + 7}`} stroke={BEGE} strokeWidth="1.8" strokeLinecap="round" />
-      </g>
 
-      {/* Rótulo da rede */}
-      <g>
-        <rect x={rotuloRedeX - 86} y={redeY - 42} width="172" height="26" fill="#fffefa" stroke="#bcd4e8" strokeWidth="1" />
-        <text x={rotuloRedeX} y={redeY - 24} textAnchor="middle" fontSize="14" fontWeight="500" fill="#5f7d95" fontFamily="'IBM Plex Mono', monospace">
-          {`Ø ${fmt(d.diametroMm, 0)} mm · ${d.material || "—"}`}
+        {/* Rede nova: continuação em azul + trecho substituído em vermelho */}
+        <line x1="-100" y1={redeY} x2={trechoIni} y2={redeY} stroke={AZUL} strokeWidth="2" />
+        <line x1={trechoFim} y1={redeY} x2="900" y2={redeY} stroke={AZUL} strokeWidth="2" />
+        <line x1={trechoIni} y1={redeY} x2={trechoFim} y2={redeY} stroke={VERMELHO} strokeWidth="4" />
+        <line
+          x1={trechoIni}
+          y1={redeY}
+          x2={trechoFim}
+          y2={redeY}
+          stroke="#ffffff"
+          strokeWidth="1.1"
+          strokeDasharray="7 6"
+        />
+        <rect x={leakX - 66} y={redeY - 30} width="132" height="22" fill="#ffffff" opacity="0.9" />
+        <text x={leakX} y={redeY - 13} fontSize="19" fill={AZUL} textAnchor="middle" letterSpacing="0.5">
+          {rotuloNova}
         </text>
-        <line x1={rotuloRedeX} y1={redeY - 16} x2={rotuloRedeX} y2={redeY - 6} stroke={AZUL} strokeWidth="1" />
-      </g>
 
-      {/* Cota do trecho substituído */}
-      <g stroke={BEGE} strokeWidth="1">
-        <line x1={leakX - trechoPx / 2} y1={redeY + (d.ladoRua === "sul" ? 16 : -16)} x2={leakX - trechoPx / 2} y2={cotaTrechoY + (d.ladoRua === "sul" ? 8 : -8)} strokeDasharray="3 3" />
-        <line x1={leakX + trechoPx / 2} y1={redeY + (d.ladoRua === "sul" ? 16 : -16)} x2={leakX + trechoPx / 2} y2={cotaTrechoY + (d.ladoRua === "sul" ? 8 : -8)} strokeDasharray="3 3" />
-        <line x1={leakX - trechoPx / 2} y1={cotaTrechoY} x2={leakX + trechoPx / 2} y2={cotaTrechoY} markerStart="url(#setaLaranja)" markerEnd="url(#setaLaranja)" />
-      </g>
-      <rect x={leakX - 92} y={cotaTrechoY - 13} width="184" height="26" fill="#ffffff" stroke={BEGE} strokeWidth="0.9" />
-      <text x={leakX} y={cotaTrechoY + 5} textAnchor="middle" fontSize="13.5" fontWeight="500" fill="#8a6d4f" fontFamily="'IBM Plex Mono', monospace">
-        {`${fmt(d.trechoM)} m substituídos`}
-      </text>
+        {/* Símbolos das peças sobre o trecho novo */}
+        {pecas.map((tipo, i) => {
+          const x =
+            pecas.length === 1
+              ? leakX
+              : trechoIni + 18 + (i * (trechoFim - trechoIni - 36)) / (pecas.length - 1);
+          return (
+            <g key={`${tipo}-${i}`} transform={`translate(${x - 15} ${redeY - 10}) scale(0.85)`}>
+              <rect x="-2" y="-2" width="40" height="28" fill="#ffffff" opacity="0.85" />
+              <SimboloPeca tipo={tipo} />
+            </g>
+          );
+        })}
 
-      {/* Cota de afastamento do meio-fio */}
-      {d.afastamentoMeioFioM > 0 && d.ladoRua !== "centro" ? (
-        <g>
-          <line x1={cotaAfastX} y1={meioFioY} x2={cotaAfastX} y2={redeY} stroke={AZUL_ESC} strokeWidth="1" markerStart="url(#seta)" markerEnd="url(#seta)" />
-          <rect x={cotaAfastX + 8} y={(meioFioY + redeY) / 2 - 12} width="76" height="24" fill="#ffffff" stroke={AZUL_ESC} strokeWidth="0.9" />
-          <text x={cotaAfastX + 46} y={(meioFioY + redeY) / 2 + 5} textAnchor="middle" fontSize="12" fontWeight="500" fill={AZUL_ESC} fontFamily="'IBM Plex Mono', monospace">
-            {`${fmt(d.afastamentoMeioFioM)} m`}
-          </text>
-          <text x={cotaAfastX + 46} y={meioFioY + (d.ladoRua === "sul" ? 34 : -24)} textAnchor="middle" fontSize="10.5" fill={CINZA}>
-            meio-fio
-          </text>
+        {/* Registro / ramal próximos */}
+        {d.temRegistro ? (
+          <g transform={`translate(${Math.max(190, trechoIni - 70)} ${redeY - 12})`}>
+            <SimboloPeca tipo="REGISTRO" />
+          </g>
+        ) : null}
+        {d.temRamal ? (
+          <g stroke={AZUL} strokeWidth="1.8">
+            <line x1={trechoFim + 46} y1={redeY} x2={trechoFim + 46} y2={redeY - 58} />
+            <rect x={trechoFim + 34} y={redeY - 72} width="24" height="14" fill="#ffffff" />
+          </g>
+        ) : null}
+
+        {/* Círculo preto de destaque da intervenção */}
+        <circle cx={leakX} cy={redeY} r="148" fill="none" stroke="#c25e4e" strokeWidth="2.2" strokeDasharray="10 7" opacity="0.85" />
+        <circle cx={leakX} cy={redeY} r="160" fill="none" stroke="#c25e4e" strokeWidth="0.8" opacity="0.4" />
+
+        {/* Pontos A, B, A1, B1 */}
+        {([
+          [trechoIni, redeY, "A"],
+          [trechoFim, redeY, "B"],
+          [trechoIni, redeY - 64, "A1"],
+          [trechoFim, redeY + 64, "B1"],
+        ] as [number, number, string][]).map(([x, y, rotulo]) => (
+          <g key={rotulo}>
+            <circle cx={x} cy={y} r="13" fill="#ffffff" stroke="#5f7d95" strokeWidth="1.4" />
+            <text x={x} y={y + 4.5} textAnchor="middle" fontSize="12.5" fontWeight="600" fill="#43586c">
+              {rotulo}
+            </text>
+          </g>
+        ))}
+        <line x1={trechoIni} y1={redeY - 14} x2={trechoIni} y2={redeY - 50} stroke="#a8bfd2" strokeWidth="1" strokeDasharray="3 3" />
+        <line x1={trechoFim} y1={redeY + 14} x2={trechoFim} y2={redeY + 50} stroke="#a8bfd2" strokeWidth="1" strokeDasharray="3 3" />
+
+        {/* Cota do trecho substituído */}
+        <g stroke="#c25e4e" strokeWidth="1">
+          <line x1={trechoIni} y1={redeY + 22} x2={trechoIni} y2={redeY + 44} strokeDasharray="3 3" />
+          <line x1={trechoFim} y1={redeY + 22} x2={trechoFim} y2={redeY + 44} strokeDasharray="3 3" />
+          <line x1={trechoIni} y1={redeY + 40} x2={trechoFim} y2={redeY + 40} />
+          <polygon points={`${trechoIni},${redeY + 40} ${trechoIni + 9},${redeY + 36} ${trechoIni + 9},${redeY + 44}`} fill="#c25e4e" stroke="none" />
+          <polygon points={`${trechoFim},${redeY + 40} ${trechoFim - 9},${redeY + 36} ${trechoFim - 9},${redeY + 44}`} fill="#c25e4e" stroke="none" />
         </g>
-      ) : null}
-
-      {/* Rótulos escavação e vazamento */}
-      <g fontSize="12" fontWeight="500">
-        <line x1={leakX - escW / 2 + 8} y1={redeY - escH / 2} x2={clamp(leakX - escW / 2 - 120, 300, 640)} y2={redeY - escH / 2 - 44} stroke={BEGE} strokeWidth="0.9" />
-        <rect x={clamp(leakX - escW / 2 - 316, 176, 440)} y={redeY - escH / 2 - 72} width="196" height="26" fill="#ffffff" stroke={BEGE} strokeWidth="0.9" />
-        <text x={clamp(leakX - escW / 2 - 316, 176, 440) + 98} y={redeY - escH / 2 - 54} textAnchor="middle" fill="#8a6d4f" fontFamily="'IBM Plex Mono', monospace" fontSize="12.5">
-          {`ESCAVAÇÃO ${fmt(d.escCompM)} × ${fmt(d.escLargM)} m`}
+        <rect x={leakX - 88} y={redeY + 28} width="176" height="24" fill="#ffffff" stroke="#e3c4bc" strokeWidth="0.9" />
+        <text x={leakX} y={redeY + 44} textAnchor="middle" fontSize="13.5" fill="#9a4a3c">
+          {`${fmt(d.trechoM)} m substituídos`}
         </text>
       </g>
 
       {/* Norte */}
-      <g transform={`translate(748 72)`}>
-        <circle r="30" fill="#ffffff" stroke={AZUL_ESC} strokeWidth="1.1" />
-        <g transform={`rotate(${norteDeg})`}>
-          <polygon points="0,-24 8,8 0,2 -8,8" fill={AZUL_ESC} />
-          <polygon points="0,24 6,4 -6,4" fill="#d6e7f2" />
-        </g>
-        <text y="-38" textAnchor="middle" fontSize="15" fontWeight="500" fill={AZUL_ESC}>N</text>
+      <g transform="translate(742 64)">
+        <circle r="27" fill="#ffffff" stroke="#a8bfd2" strokeWidth="1" />
+        <polygon points="0,-20 7,7 0,1 -7,7" fill="#5f7d95" />
+        <polygon points="0,20 5,3 -5,3" fill="#d6e7f2" />
+        <text y="-34" textAnchor="middle" fontSize="14" fontWeight="600" fill="#5f7d95">N</text>
       </g>
-
-      <text x="788" y="528" textAnchor="end" fontSize="11" fill={CINZA} fontFamily="'IBM Plex Mono', monospace" letterSpacing="1">
+      <text x="788" y="744" textAnchor="end" fontSize="11" fill="#9aa3ad" letterSpacing="1.5">
         CROQUI ESQUEMÁTICO · SEM ESCALA
-      </text>
-      <text x="176" y="528" fontSize="11" fill={CINZA} fontFamily="'IBM Plex Mono', monospace" letterSpacing="1">
-        {d.ladoRua === "norte" ? "REDE NO LADO NORTE DA VIA" : d.ladoRua === "sul" ? "REDE NO LADO SUL DA VIA" : "REDE NO EIXO DA VIA"}
       </text>
     </svg>
   );
 }
 
 export function LegendaCroqui({ temRegistro, temRamal }: { temRegistro: boolean; temRamal: boolean }) {
-  const item = "flex items-center gap-2 text-[11px] leading-tight text-[#7c8590]";
+  const item = "flex items-center gap-2 text-[11px] leading-tight text-[#555]";
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-2">
       <span className={item}>
-        <svg width="34" height="10" aria-hidden="true"><line x1="1" y1="5" x2="33" y2="5" stroke={AZUL} strokeWidth="3" strokeLinecap="round" /></svg>
-        Rede de água existente
+        <svg width="34" height="10" aria-hidden="true"><line x1="1" y1="5" x2="33" y2="5" stroke={AZUL} strokeWidth="2.4" /></svg>
+        Rede existente
       </span>
       <span className={item}>
-        <svg width="34" height="10" aria-hidden="true"><line x1="1" y1="5" x2="33" y2="5" stroke={BEGE} strokeWidth="5" strokeLinecap="round" /></svg>
-        Trecho substituído
+        <svg width="34" height="10" aria-hidden="true"><line x1="1" y1="5" x2="33" y2="5" stroke={VERMELHO} strokeWidth="3.4" /></svg>
+        Trecho novo / substituído
       </span>
       <span className={item}>
-        <svg width="20" height="20" aria-hidden="true">
-          <circle cx="10" cy="10" r="7" fill="#fff" stroke={BEGE} strokeWidth="1.6" />
-          <path d="M6 6 L14 14 M14 6 L6 14" stroke={BEGE} strokeWidth="1.4" strokeLinecap="round" />
-        </svg>
-        Ponto do vazamento
-      </span>
-      <span className={item}>
-        <svg width="26" height="16" aria-hidden="true">
-          <rect x="1" y="1" width="24" height="14" fill="#faf5ec" stroke={BEGE} strokeWidth="1.8" strokeDasharray="4 3" />
-        </svg>
-        Área escavada
+        <svg width="20" height="20" aria-hidden="true"><circle cx="10" cy="10" r="7" fill="none" stroke={VERMELHO} strokeWidth="1.8" strokeDasharray="4 3" /></svg>
+        Área da intervenção
       </span>
       {temRegistro ? (
-        <span className={item}>
-          <svg width="20" height="20" aria-hidden="true">
-            <circle cx="10" cy="10" r="8" fill="#fff" stroke={AZUL_ESC} strokeWidth="1.1" />
-            <path d="M5 6 L15 14 L15 6 L5 14 Z" fill="none" stroke={AZUL_ESC} strokeWidth="0.9" />
-          </svg>
-          Registro / válvula
-        </span>
+        <span className={item}><SimboloPeca tipo="REGISTRO" tamanho={0.8} /> Registro</span>
       ) : null}
-      {temRamal ? (
-        <span className={item}>
-          <svg width="20" height="20" aria-hidden="true">
-            <line x1="10" y1="19" x2="10" y2="6" stroke={AZUL} strokeWidth="2" />
-            <rect x="3" y="1" width="14" height="7" fill="#fff" stroke={AZUL} strokeWidth="1" />
-          </svg>
-          Ramal / hidrômetro
-        </span>
-      ) : null}
-      <span className={item}>
-        <svg width="20" height="20" aria-hidden="true">
-          <circle cx="10" cy="10" r="7" fill="#fff" stroke={AZUL} strokeWidth="1.3" />
-          <circle cx="10" cy="10" r="2.4" fill={AZUL} />
-        </svg>
-        Nó da rede
-      </span>
+      {temRamal ? <span className={item}>Ramal / hidrômetro</span> : null}
     </div>
   );
 }

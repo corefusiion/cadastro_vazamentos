@@ -1,8 +1,86 @@
 # Cadastro de Correção de Vazamento — Ficha e Croqui
 
-Protótipo de sistema para a empreiteira registrar correções de vazamento em
-rede de água e gerar a folha de cadastro para a Embasa, com controle de
-metros de rede substituídos e número de vazamentos.
+Sistema para a empreiteira registrar correções de vazamento em rede de
+água e gerar a folha de cadastro (A4) com croqui técnico georreferenciado
+para a Embasa, exportação DXF no padrão da Embasa (abre no AutoCAD e
+salva DWG), geração em lote, dashboard de produção, tabela de cadastros
+executados e mapa da unidade (Salvador e Lauro de Freitas/BA).
+
+**Stack:** TypeScript de ponta a ponta — front React 19 + Tailwind CSS,
+servidor Bun (primo do Node.js), banco SQL via Drizzle ORM: SQLite local
+no desenvolvimento e PostgreSQL (Supabase) na nuvem, trocável só pela
+variável `DATABASE_URL`.
+
+## Início rápido (clonar e rodar na sua máquina)
+
+### 1. Instale os pré-requisitos (uma vez só)
+
+- **Git** — https://git-scm.com/downloads
+- **Bun 1.1+** (runtime + instalador + bundler, substitui o Node aqui):
+  - Windows (PowerShell): `powershell -c "irm bun.sh/install.ps1 | iex"`
+  - macOS/Linux: `curl -fsSL https://bun.sh/install | bash`
+  - Confira com `bun --version`.
+
+Não precisa instalar banco de dados: o desenvolvimento usa SQLite local
+(arquivo `dados.db`, criado automaticamente).
+
+### 2. Clone e suba o sistema
+
+```bash
+git clone https://github.com/corefusiion/cadastro_vazamentos.git
+cd cadastro_vazamentos/standalone
+bun install     # instala as dependências
+bun run dev     # compila o front, cria as tabelas e sobe o servidor
+```
+
+Abra **http://localhost:3000** no navegador. Pronto: dashboard, ficha,
+lote, cadastros executados e mapa funcionando com banco local.
+
+Comandos úteis (dentro de `standalone/`):
+
+| Comando | O que faz |
+| --- | --- |
+| `bun run dev` | build do front + servidor (migração automática) |
+| `bun run build` | só compila o front para `standalone/public` |
+| `bun run migrate` | cria/atualiza as tabelas no banco configurado |
+| `bun run start` | só sobe o servidor (front já compilado) |
+| `PORTA=8080 bun run start` | sobe em outra porta |
+
+### 3. Parametrização (.env)
+
+Copie `.env.example` (na raiz) para `standalone/.env` e ajuste:
+
+| Variável | Para quê |
+| --- | --- |
+| `DATABASE_URL` | Vazio ou `file:./dados.db` = SQLite local. `postgres://...` = PostgreSQL/Supabase |
+| `PORTA` | Porta do servidor (padrão 3000) |
+| `SUPABASE_URL` / `SUPABASE_ANON_KEY` | Opcionais, só se o front um dia falar direto com o Supabase |
+
+### 4. Subir no Supabase (quando quiser a nuvem)
+
+1. Crie um projeto em https://supabase.com e anote a senha do banco.
+2. **Project Settings → Database → Connection string → URI**: copie a
+   connection string (Session pooler ou direta) trocando
+   `[YOUR-PASSWORD]` pela senha.
+3. Cole em `DATABASE_URL` no `standalone/.env` e rode:
+
+```bash
+cd cadastro_vazamentos/standalone
+bun run migrate   # cria fichas e geo_cache no Postgres do Supabase
+bun run dev
+```
+
+Os nomes de tabelas/colunas são idênticos nos dois bancos; o schema
+Postgres equivalente está em `drizzle-pg/` (a migração
+`drizzle-pg/0001_schema_completo.sql` também pode ser colada direto no
+SQL Editor do Supabase).
+
+> Segurança: a `DATABASE_URL` contém a senha do banco — nunca commite o
+> `.env` (já está no `.gitignore`). A API standalone não tem login
+> próprio nesta versão; se expor na internet, coloque atrás de
+> autenticação/reverse proxy.
+
+---
 
 ## Folha redesenhada (modelo Embasa)
 

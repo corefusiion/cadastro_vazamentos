@@ -1,5 +1,5 @@
 -- Schema SQLite (desenvolvimento local standalone).
--- Equivalente às migrações drizzle/0001..0006 do Space, numa criação só.
+-- Equivalente às migrações drizzle/0001..0007 do Space, numa criação só.
 CREATE TABLE IF NOT EXISTS fichas (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   protocolo TEXT NOT NULL DEFAULT '',
@@ -56,6 +56,9 @@ CREATE TABLE IF NOT EXISTS fichas (
   amarracao_distancia_m REAL NOT NULL DEFAULT 0,
   responsavel_obra TEXT NOT NULL DEFAULT '',
   responsavel_funcao TEXT NOT NULL DEFAULT '',
+  fotos_json TEXT NOT NULL DEFAULT '[]',
+  edicao_croqui_json TEXT NOT NULL DEFAULT '',
+  base_importada_json TEXT NOT NULL DEFAULT '',
   created_at INTEGER NOT NULL DEFAULT 0,
   updated_at INTEGER NOT NULL DEFAULT 0
 );

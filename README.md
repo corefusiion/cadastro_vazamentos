@@ -280,3 +280,39 @@ docs/              Padrão Embasa (análise do DWG) e modelo oficial
   verdade.
 - O restante — folha, croqui, símbolos, DXF, lote, dashboard, simulação,
   georreferenciamento OpenStreetMap — é o mesmo código nos dois.
+
+### Melhorias 2, 4, 6, 7, 8 e 9 (foto, editor, base, relatório, alertas, histórico)
+
+- **Foto da intervenção**: câmera/galeria do celular, compressão no
+  cliente (máx. 1280 px, JPEG), legenda, data/hora e GPS do EXIF (ou
+  informado/capturado do aparelho). Aparece na folha, entra no zip do
+  lote. No Space os bytes ficam em `ctx.blobs`; no standalone, em
+  arquivos em `standalone/fotos/` servidos em `/fotos/<nome>` (faça
+  backup dessa pasta junto com o banco).
+- **Editor do croqui**: arrastar ponto, extremos A/B, trecho, peças,
+  rótulo DN e círculo de destaque (ou ajustes finos por controle
+  deslizante), com botão para voltar ao automático. As posições ficam
+  salvas na ficha e valem para folha, SVG e DXF.
+- **Importar base da Embasa**: DXF ASCII exportado do DWG da base
+  (limite de 8 MB; DWG binário não é lido no navegador) vira camada de
+  referência sob o croqui/mapa e entra no DXF exportado nos layers
+  originais. Parser próprio em `client/src/dxfImport.ts`
+  (LINE/LWPOLYLINE/CIRCLE/ARC/TEXT/INSERT simples).
+- **Relatório mensal**: guia própria com mês escolhível, totais,
+  gráficos de linhas, produção por equipe/bairro/serviço e lista com
+  OS; download em HTML imprimível (PDF pelo navegador) para medição.
+- **Alertas de qualidade**: sem georreferenciamento, sem foto, sem
+  OS/matrícula, DN incompatível com as redes existentes, trecho zero
+  em substituição e data futura — na ficha, na tabela (com filtro
+  "Só com pendências") e no contador do dashboard. Não bloqueiam salvar.
+- **Histórico por logradouro**: clicar no logradouro na tabela (ou
+  abrir a ficha/mapa) mostra todas as intervenções da rua, com
+  destaque de reincidência de vazamento no mesmo trecho.
+
+Novos módulos do front: `client/src/melhorias.ts` (tipos, alertas,
+histórico), `client/src/fotos.ts` (EXIF + compressão),
+`client/src/dxfImport.ts` (parser da base) e
+`client/src/relatorio.ts` (relatório mensal). Novas colunas em
+`fichas`: `fotos_json`, `edicao_croqui_json`, `base_importada_json`
+(migração `drizzle/0007`, schemas standalone e `drizzle-pg`
+equivalentes; bancos standalone antigos ganham as colunas na subida).

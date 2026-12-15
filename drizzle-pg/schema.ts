@@ -59,6 +59,9 @@ export const fichas = pgTable("fichas", {
   amarracaoDistanciaM: doublePrecision("amarracao_distancia_m").notNull().default(0),
   responsavelObra: text("responsavel_obra").notNull().default(""),
   responsavelFuncao: text("responsavel_funcao").notNull().default(""),
+  fotosJson: text("fotos_json").notNull().default("[]"),
+  edicaoCroquiJson: text("edicao_croqui_json").notNull().default(""),
+  baseImportadaJson: text("base_importada_json").notNull().default(""),
   createdAt: bigint("created_at", { mode: "number" }).notNull().default(0),
   updatedAt: bigint("updated_at", { mode: "number" }).notNull().default(0),
 });

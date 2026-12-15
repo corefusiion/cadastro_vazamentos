@@ -75,6 +75,23 @@ export async function migrar(): Promise<string> {
     .map((c) => c.replace(/^--.*$/gm, "").trim())
     .filter(Boolean);
   for (const comando of comandos) await executar(comando);
+  // Colunas das melhorias 2/4/6 em bancos criados antes delas.
+  const colunasNovas: [string, string][] = [
+    ["fotos_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["edicao_croqui_json", "TEXT NOT NULL DEFAULT ''"],
+    ["base_importada_json", "TEXT NOT NULL DEFAULT ''"],
+  ];
+  for (const [coluna, definicao] of colunasNovas) {
+    try {
+      await executar(
+        usandoPostgres
+          ? `ALTER TABLE fichas ADD COLUMN IF NOT EXISTS ${coluna} ${definicao.toLowerCase()}`
+          : `ALTER TABLE fichas ADD COLUMN ${coluna} ${definicao}`,
+      );
+    } catch {
+      // Coluna já existe (banco novo ou já migrado).
+    }
+  }
   return usandoPostgres
     ? "PostgreSQL (Supabase) — tabelas fichas e geo_cache prontas."
     : "SQLite local — tabelas fichas e geo_cache prontas.";

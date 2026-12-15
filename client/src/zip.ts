@@ -5,7 +5,8 @@
 
 export interface ArquivoZip {
   nome: string;
-  conteudo: string;
+  /** Texto (folha/DXF/relatório) ou bytes (fotos da intervenção). */
+  conteudo: string | Uint8Array;
 }
 
 const TABELA_CRC: number[] = (() => {
@@ -44,7 +45,7 @@ export function gerarZip(arquivos: ArquivoZip[]): Blob {
 
   for (const arquivo of arquivos) {
     const nomeBytes = codificador.encode(arquivo.nome);
-    const dados = codificador.encode(arquivo.conteudo);
+    const dados = typeof arquivo.conteudo === "string" ? codificador.encode(arquivo.conteudo) : arquivo.conteudo;
     const crc = crc32(dados);
 
     const local = new DataView(new ArrayBuffer(30));

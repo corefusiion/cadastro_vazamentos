@@ -73,6 +73,15 @@ export const fichas = sqliteTable("fichas", {
   // Responsável pela obra/fiscalização (carimbo da folha).
   responsavelObra: text("responsavel_obra").notNull().default(""),
   responsavelFuncao: text("responsavel_funcao").notNull().default(""),
+  // JSON: fotos da intervenção [{id, blobKey, legenda, dataHora, lat, lon,
+  // largura, altura, tamanhoKb}] — os bytes ficam em ctx.blobs.
+  fotosJson: text("fotos_json").notNull().default("[]"),
+  // JSON: edição manual do croqui (deslocamentos de trecho/peças/rótulo/
+  // círculo de destaque); "" = posicionamento automático.
+  edicaoCroquiJson: text("edicao_croqui_json").notNull().default(""),
+  // JSON: camada de referência importada de DXF da base da Embasa
+  // (entidades LINE/LWPOLYLINE/CIRCLE/TEXT/INSERT já interpretadas).
+  baseImportadaJson: text("base_importada_json").notNull().default(""),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

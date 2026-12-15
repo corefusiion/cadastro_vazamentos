@@ -361,20 +361,29 @@ export interface TrechoRede {
   lateral: number;
 }
 
+export interface AjusteTrecho {
+  trechoInicioM: number;
+  trechoFimM: number;
+  trechoLateralM: number;
+}
+
 /** Pontos A/B (extremos do trecho novo) e A1/B1 (referências laterais). */
 export function trechoRede(
   entorno: Entorno | null,
   centro: [number, number],
   trechoM: number,
   lado: "norte" | "centro" | "sul",
+  ajuste?: AjusteTrecho | null,
 ): TrechoRede {
   const geo = geometriaRede(entorno, centro);
   const comp = Math.max(trechoM, 4);
-  const off = afastamentoLado(lado);
-  const caminho = caminhoAoLongoVia(geo, -comp / 2, comp / 2, off);
+  const off = afastamentoLado(lado) + (ajuste?.trechoLateralM ?? 0);
+  const deM = -comp / 2 + (ajuste?.trechoInicioM ?? 0);
+  const ateM = comp / 2 + (ajuste?.trechoFimM ?? 0);
+  const caminho = caminhoAoLongoVia(geo, deM, ateM, off);
   const a = caminho[0] as [number, number];
   const b = caminho[caminho.length - 1] as [number, number];
-  const meio = caminhoAoLongoVia(geo, 0, 0, off)[0] as [number, number];
+  const meio = caminhoAoLongoVia(geo, (deM + ateM) / 2, (deM + ateM) / 2, off)[0] as [number, number];
   const a1: [number, number] = [a[0] + geo.perp[0] * 9, a[1] + geo.perp[1] * 9];
   const b1: [number, number] = [b[0] - geo.perp[0] * 9, b[1] - geo.perp[1] * 9];
   return { a, b, centro: meio, a1, b1, geo, caminho, lateral: off };

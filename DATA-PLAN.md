@@ -37,3 +37,14 @@ MATCHKEY/NUMERO e estilos de texto. Análise completa em
 `docs/padrao-embasa-dxf.md` no repositório do projeto. O DXF (AC1015) é
 gerado no cliente com código próprio (`client/src/dxf.ts`) e validado
 relendo a estrutura antes do download.
+
+## Arquivos do usuário (melhorias 2 e 6)
+
+- **Fotos da intervenção**: enviadas pelo usuário (câmera/galeria),
+  comprimidas no cliente; bytes em `ctx.blobs` (chave `fotos/<uuid>.jpg`),
+  metadados (legenda, data/hora, GPS do EXIF ou informado) em
+  `fichas.fotos_json`. Nenhuma fonte externa.
+- **DXF da base da Embasa**: arquivo exportado pelo usuário do DWG da
+  base e importado no cliente (`client/src/dxfImport.ts`); entidades
+  interpretadas ficam em `fichas.base_importada_json` como camada de
+  referência. Nenhuma fonte externa.

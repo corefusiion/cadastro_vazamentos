@@ -43,6 +43,13 @@
       "when": 1797350234928,
       "tag": "0006_simulacao_amarracoes_responsavel_obra",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "6",
+      "when": 1797352395946,
+      "tag": "0007_fotos_editor_croqui_base_importada",
+      "breakpoints": true
     }
   ]
 }

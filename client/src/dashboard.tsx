@@ -8,9 +8,10 @@ import { useMemo, useState } from "react";
 import type { ApiResponse } from "./api";
 import type { api } from "./api";
 import { fmt } from "./croqui";
+import { alertasDaFicha } from "./melhorias";
 
 type Ficha = ApiResponse<typeof api, "listFichas">["fichas"][number];
-type Guia = "dashboard" | "ficha" | "dados" | "lote" | "registros" | "mapa";
+type Guia = "dashboard" | "ficha" | "dados" | "lote" | "registros" | "mapa" | "relatorio";
 type Periodo = 7 | 30 | 90 | 0; // 0 = tudo
 type Granularidade = "dia" | "semana" | "mes";
 
@@ -337,7 +338,28 @@ export function Dashboard({
     { rotulo: "Gerar em lote", acao: () => onIrPara("lote") },
     { rotulo: "Cadastros executados", acao: () => onIrPara("registros") },
     { rotulo: "Mapa da unidade", acao: () => onIrPara("mapa") },
+    { rotulo: "Relatório mensal", acao: () => onIrPara("relatorio") },
   ];
+
+  const pendencias = useMemo(() => {
+    const hojeIso = isoDe(hoje);
+    const reais = filtradas.filter((f) => !f.simulacao);
+    let totalAlertas = 0;
+    let fichasComAlerta = 0;
+    const porCodigo = new Map<string, number>();
+    for (const f of reais) {
+      const alertas = alertasDaFicha(f, hojeIso);
+      if (alertas.length) fichasComAlerta += 1;
+      totalAlertas += alertas.length;
+      for (const a of alertas) porCodigo.set(a.rotulo, (porCodigo.get(a.rotulo) ?? 0) + 1);
+    }
+    return {
+      totalAlertas,
+      fichasComAlerta,
+      reais: reais.length,
+      principais: [...porCodigo.entries()].sort((a, b) => b[1] - a[1]).slice(0, 4),
+    };
+  }, [filtradas, hoje]);
 
   const pctGeo = filtradas.length
     ? Math.round((totais.geo / filtradas.length) * 100)
@@ -481,6 +503,27 @@ export function Dashboard({
                 <div className="mt-2 text-[12px] text-[var(--dim)]">{s.rotulo}</div>
               </div>
             ))}
+          </div>
+
+          <div className="mt-4 flex flex-wrap items-center gap-x-4 gap-y-2 border border-[#e5d3c3] bg-[#fdfaf5] px-4 py-3 dark:border-[var(--border)] dark:bg-[var(--surface)]">
+            <p className="text-sm">
+              <strong className="font-semibold">Alertas de qualidade:</strong>{" "}
+              {pendencias.totalAlertas === 0
+                ? `nenhuma pendência nos ${pendencias.reais} cadastro(s) reais do período.`
+                : `${pendencias.totalAlertas} alerta(s) em ${pendencias.fichasComAlerta} de ${pendencias.reais} cadastro(s) reais do período` +
+                  (pendencias.principais.length
+                    ? ` — ${pendencias.principais.map(([rotulo, qtd]) => `${rotulo.toLowerCase()} (${qtd})`).join(", ")}.`
+                    : ".")}
+            </p>
+            {pendencias.totalAlertas > 0 ? (
+              <button
+                type="button"
+                onClick={() => onIrPara("registros")}
+                className="ml-auto min-h-10 border border-[#d9bda6] bg-[#faf3ec] px-3.5 text-[13px] font-medium text-[#7a5c44] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]"
+              >
+                Ver pendências na tabela
+              </button>
+            ) : null}
           </div>
 
           {filtradas.length === 0 ? (

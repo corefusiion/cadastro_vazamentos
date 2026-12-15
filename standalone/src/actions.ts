@@ -1,12 +1,20 @@
 // Ações do servidor standalone — mesmos nomes e contratos das ações do
-// Space (listFichas, saveFicha, deleteFicha, geocodificarEndereco,
+// Space (listFichas, saveFicha, deleteFicha, uploadFoto, excluirFoto,
+// geocodificarEndereco,
 // buscarEntorno), para o front funcionar igual nos dois ambientes.
 // A validação (zod) e a lógica de georreferenciamento (Nominatim/Overpass
 // com cache) são as mesmas de server/src/actions.ts; muda só a persistência,
 // que aqui passa pela camada trocável de db.ts (SQLite ou Postgres/Supabase).
 
 import { z } from "zod";
+import { mkdir, unlink, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { consultar, executar, usandoPostgres } from "./db";
+
+// Fotos da intervenção ficam em arquivos em standalone/fotos/ (servidas
+// em /fotos/<nome> pelo server.ts); a ficha guarda só os metadados.
+export const pastaFotos = join(dirname(fileURLToPath(import.meta.url)), "..", "fotos");
 
 const pecaSchema = z.object({
   tipo: z.string().trim().max(40).default(""),
@@ -25,6 +33,30 @@ const pontoSchema = z.object({
   prof: z.string().trim().max(20).default(""),
   larg: z.string().trim().max(20).default(""),
   comp: z.string().trim().max(20).default(""),
+});
+
+const fotoSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  blobKey: z.string().trim().min(1).max(200),
+  legenda: z.string().trim().max(200).default(""),
+  dataHora: z.string().trim().max(30).default(""),
+  lat: z.number().min(-90).max(90).default(0),
+  lon: z.number().min(-180).max(180).default(0),
+  largura: z.number().int().min(0).max(20000).default(0),
+  altura: z.number().int().min(0).max(20000).default(0),
+  tamanhoKb: z.number().min(0).max(100000).default(0),
+});
+const fotoOutSchema = fotoSchema.extend({ url: z.string() });
+const edicaoCroquiSchema = z.object({
+  trechoInicioM: z.number().min(-200).max(200).default(0),
+  trechoFimM: z.number().min(-200).max(200).default(0),
+  trechoLateralM: z.number().min(-60).max(60).default(0),
+  pecasM: z.array(z.number().min(-200).max(200)).max(40).default([]),
+  rotuloAoLongoM: z.number().min(-200).max(200).default(0),
+  rotuloLateralM: z.number().min(-60).max(60).default(0),
+  destaqueAoLongoM: z.number().min(-200).max(200).default(0),
+  destaqueLateralM: z.number().min(-60).max(60).default(0),
+  destaqueRaioExtraM: z.number().min(-40).max(120).default(0),
 });
 
 const fichaFields = {
@@ -83,6 +115,9 @@ const fichaFields = {
   amarracaoDistanciaM: z.number().min(0).max(10000).default(0),
   responsavelObra: z.string().trim().max(120).default(""),
   responsavelFuncao: z.string().trim().max(80).default(""),
+  fotos: z.array(fotoSchema).max(12).default([]),
+  edicaoCroqui: edicaoCroquiSchema.nullable().default(null),
+  baseImportadaJson: z.string().max(3000000).default(""),
 };
 
 const fichaOut = z.object({
@@ -141,6 +176,9 @@ const fichaOut = z.object({
   amarracaoDistanciaM: z.number(),
   responsavelObra: z.string(),
   responsavelFuncao: z.string(),
+  fotos: z.array(fotoOutSchema),
+  edicaoCroqui: edicaoCroquiSchema.nullable(),
+  baseImportadaJson: z.string(),
   updatedAt: z.string(),
 });
 
@@ -293,7 +331,8 @@ const COLUNAS = [
   "pontos", "status", "tipo_servico", "obs_administrativo", "geo_fonte",
   "geo_lat", "geo_lon", "utm_e", "utm_n", "entorno_json", "simulacao",
   "amarracao_meio_fio_m", "amarracao_ponto_fixo", "amarracao_distancia_m",
-  "responsavel_obra", "responsavel_funcao",
+  "responsavel_obra", "responsavel_funcao", "fotos_json",
+  "edicao_croqui_json", "base_importada_json",
 ] as const;
 
 const camel = (s: string): string =>
@@ -307,6 +346,22 @@ function linhaParaFicha(row: Record<string, unknown>): z.infer<typeof fichaOut> 
     const valor = row[coluna];
     if (coluna === "pecas_lista") bruto.pecasLista = parseLista(String(valor ?? "[]"), pecaSchema);
     else if (coluna === "pontos") bruto.pontos = parseLista(String(valor ?? "[]"), pontoSchema);
+    else if (coluna === "fotos_json")
+      bruto.fotos = parseLista(String(valor ?? "[]"), fotoSchema).map((f) => ({
+        ...f,
+        url: `/${f.blobKey}`,
+      }));
+    else if (coluna === "edicao_croqui_json") {
+      bruto.edicaoCroqui = null;
+      if (valor) {
+        try {
+          const parsed = edicaoCroquiSchema.safeParse(JSON.parse(String(valor)));
+          bruto.edicaoCroqui = parsed.success ? parsed.data : null;
+        } catch {
+          bruto.edicaoCroqui = null;
+        }
+      }
+    }
     else if (coluna === "tem_registro" || coluna === "tem_ramal" || coluna === "simulacao")
       bruto[camel(coluna)] = valor === true || valor === 1 || valor === "1";
     else if (typeof valor === "string" && /(_mm|_m|_pct|_lat|_lon|utm_)/.test(coluna))
@@ -333,11 +388,13 @@ export const acoes = {
 
   async saveFicha(args: unknown) {
     const dados = saveSchema.parse(args);
-    const { id, pecasLista, pontos, ...resto } = dados;
+    const { id, pecasLista, pontos, fotos, edicaoCroqui, ...resto } = dados;
     const valores: Record<string, unknown> = {
       ...resto,
       pecasLista: JSON.stringify(pecasLista),
       pontos: JSON.stringify(pontos),
+      fotosJson: JSON.stringify(fotos),
+      edicaoCroquiJson: edicaoCroqui ? JSON.stringify(edicaoCroqui) : "",
     };
     const agora = Date.now();
     const params = COLUNAS.map((coluna) => {
@@ -362,6 +419,31 @@ export const acoes = {
     const row = rows[0];
     if (!row) throw new Error("Não foi possível salvar a ficha.");
     return { ficha: linhaParaFicha(row) };
+  },
+
+  async uploadFoto(args: unknown) {
+    const dados = z
+      .object({
+        dataBase64: z.string().min(100).max(1200000),
+        mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+      })
+      .parse(args);
+    const bytes = Buffer.from(dados.dataBase64, "base64");
+    if (bytes.length > 900000) {
+      throw new Error("Foto grande demais mesmo após a compressão. Tente outra imagem.");
+    }
+    const ext = dados.mimeType === "image/png" ? "png" : dados.mimeType === "image/webp" ? "webp" : "jpg";
+    const nome = `${crypto.randomUUID()}.${ext}`;
+    await mkdir(pastaFotos, { recursive: true });
+    await writeFile(join(pastaFotos, nome), bytes);
+    return { blobKey: `fotos/${nome}`, url: `/fotos/${nome}` };
+  },
+
+  async excluirFoto(args: unknown) {
+    const { blobKey } = z.object({ blobKey: z.string().trim().min(1).max(200) }).parse(args);
+    if (!blobKey.startsWith("fotos/") || blobKey.includes("..")) return { ok: false };
+    await unlink(join(pastaFotos, blobKey.slice("fotos/".length))).catch(() => undefined);
+    return { ok: true };
   },
 
   async deleteFicha(args: unknown) {

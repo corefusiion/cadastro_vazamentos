@@ -27,13 +27,36 @@ import { baixarBlob, gerarZip, type ArquivoZip } from "./zip";
 import { Dashboard } from "./dashboard";
 import { caixaSimbolo, caminhoSvgSimbolo, simboloDaPeca } from "./simbolos";
 import { gerarDemandasSimulacao } from "./simulacao";
+import {
+  alertasDaFicha,
+  analisarReincidencia,
+  aplicarArrastoEdicao,
+  edicaoTemAjuste,
+  edicaoVazia,
+  historicoDoLogradouro,
+  parseBaseImportada,
+  pontoBaseParaUtm,
+  type BaseImportada,
+  type EdicaoCroqui,
+  type FotoIntervencao,
+} from "./melhorias";
+import {
+  comprimirFoto,
+  dataHoraBr,
+  dataHoraLocalDe,
+  lerExif,
+  urlParaBytes,
+  urlParaDataUrl,
+} from "./fotos";
+import { importarDxfBase, LIMITE_DXF_MB } from "./dxfImport";
+import { dadosRelatorioMensal, graficoLinhasSvg, htmlRelatorioMensal } from "./relatorio";
 import logoEmbasa from "./assets/logo-embasa.jpg";
 
 const FIELDS = actionFields<typeof Actions>();
 
 type Ficha = ApiResponse<typeof api, "listFichas">["fichas"][number];
 type Status = Ficha["status"];
-type Aba = "dashboard" | "ficha" | "dados" | "lote" | "registros" | "mapa";
+type Aba = "dashboard" | "ficha" | "dados" | "lote" | "registros" | "mapa" | "relatorio";
 type Peca = Ficha["pecasLista"][number];
 type Ponto = Ficha["pontos"][number];
 
@@ -93,6 +116,9 @@ interface Form {
   utmE: string;
   utmN: string;
   entorno: Entorno | null;
+  fotos: FotoIntervencao[];
+  edicaoCroqui: EdicaoCroqui | null;
+  baseImportada: BaseImportada | null;
 }
 
 const TIPOS_SERVICO = [
@@ -202,6 +228,9 @@ const EXEMPLO: Form = {
   utmE: "",
   utmN: "",
   entorno: null,
+  fotos: [],
+  edicaoCroqui: null,
+  baseImportada: null,
 };
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -289,6 +318,9 @@ function formDaFicha(f: Ficha): Form {
     utmE: f.utmE ? String(Math.round(f.utmE * 100) / 100).replace(".", ",") : "",
     utmN: f.utmN ? String(Math.round(f.utmN * 100) / 100).replace(".", ",") : "",
     entorno: parseEntorno(f.entornoJson),
+    fotos: f.fotos,
+    edicaoCroqui: f.edicaoCroqui,
+    baseImportada: parseBaseImportada(f.baseImportadaJson),
   };
 }
 
@@ -357,6 +389,13 @@ export function App() {
   const [mapaFim, setMapaFim] = useState("");
   const [mapaSelecionadoId, setMapaSelecionadoId] = useState<number | null>(null);
   const [mapaIndisponivel, setMapaIndisponivel] = useState(false);
+  const [editorAtivo, setEditorAtivo] = useState(false);
+  const [msgFoto, setMsgFoto] = useState("");
+  const [enviandoFoto, setEnviandoFoto] = useState(false);
+  const [msgBase, setMsgBase] = useState("");
+  const [soPendencias, setSoPendencias] = useState(false);
+  const [relatorioMes, setRelatorioMes] = useState(() => hoje().slice(0, 7));
+  const [relatorioSimulacao, setRelatorioSimulacao] = useState(false);
   const croquiRef = useRef<HTMLDivElement>(null);
   const geoCacheCliente = useRef(new Map<string, unknown>());
 
@@ -401,6 +440,22 @@ export function App() {
     redesExistentes: form.redesExistentes,
     pecasTipos: form.pecasLista.map((p) => p.tipo),
     entorno: form.entorno,
+    edicao: form.edicaoCroqui,
+    baseImportada: form.baseImportada,
+    editorAtivo,
+    onEditarElemento: (elemento, dxM, dyM, indicePeca) => {
+      setForm((f) => ({
+        ...f,
+        edicaoCroqui: aplicarArrastoEdicao(f.edicaoCroqui, elemento, dxM, dyM, indicePeca ?? -1),
+      }));
+      setNotice("");
+    },
+    onMoverPosicaoPct: (deltaPct) => {
+      setForm((f) => ({
+        ...f,
+        posicaoPct: Math.min(100, Math.max(0, f.posicaoPct + deltaPct)),
+      }));
+    },
     centroUtm:
       num(form.utmE) > 0 && num(form.utmN) > 0
         ? [num(form.utmE), num(form.utmN)]
@@ -483,6 +538,9 @@ export function App() {
         utmE: num(form.utmE),
         utmN: num(form.utmN),
         entornoJson: form.entorno ? JSON.stringify(form.entorno) : "",
+        fotos: form.fotos.map(({ url: _url, ...foto }) => foto),
+        edicaoCroqui: edicaoTemAjuste(form.edicaoCroqui) ? form.edicaoCroqui : null,
+        baseImportadaJson: form.baseImportada ? JSON.stringify(form.baseImportada) : "",
       }),
     onSuccess: ({ ficha }) => {
       setEditingId(ficha.id);
@@ -558,6 +616,9 @@ export function App() {
       utmE: "",
       utmN: "",
       entorno: null,
+      fotos: [],
+      edicaoCroqui: null,
+      baseImportada: null,
       pecasLista: [pecaVazia()],
       pontos: [
         { ...pontoVazio(), pontos: "A-B" },
@@ -581,7 +642,26 @@ export function App() {
     setAba("ficha");
   };
 
-  const svgAtual = (): string => croquiRef.current?.querySelector("svg")?.outerHTML ?? "";
+  const svgAtual = (): string => {
+    const svg = croquiRef.current?.querySelector("svg");
+    if (!svg) return "";
+    const clone = svg.cloneNode(true) as SVGSVGElement;
+    clone.querySelectorAll('[role="button"]').forEach((el) => el.remove());
+    return clone.outerHTML;
+  };
+
+  const fotosDataUrl = async (fotos: FotoIntervencao[]): Promise<Map<string, string>> => {
+    const mapa = new Map<string, string>();
+    for (const foto of fotos) {
+      if (!foto.url) continue;
+      try {
+        mapa.set(foto.blobKey, await urlParaDataUrl(foto.url));
+      } catch {
+        // mantém a URL original na folha
+      }
+    }
+    return mapa;
+  };
 
   const nomeArquivo = (prefixo: string) =>
     `${prefixo}-${(form.numeroSicar || form.ordemServico || form.protocolo || form.logradouro || "vazamento").replace(/[^\w-]+/g, "-")}`;
@@ -592,8 +672,9 @@ export function App() {
     baixar(`${nomeArquivo("croqui")}.svg`, `<?xml version="1.0" encoding="UTF-8"?>\n${svg}`, "image/svg+xml");
   };
 
-  const baixarFicha = () => {
-    baixar(`${nomeArquivo("folha-cadastro")}.html`, htmlFolhaOficial(form, svgAtual()), "text/html");
+  const baixarFicha = async () => {
+    const dataUrls = await fotosDataUrl(form.fotos);
+    baixar(`${nomeArquivo("folha-cadastro")}.html`, htmlFolhaOficial(form, svgAtual(), dataUrls), "text/html");
     setNotice("Folha baixada em HTML no padrão Embasa — abra o arquivo e imprima ou salve em PDF pelo navegador.");
   };
 
@@ -642,6 +723,9 @@ export function App() {
     utmE: num(form.utmE),
     utmN: num(form.utmN),
     entorno: form.entorno,
+    edicao: form.edicaoCroqui,
+    baseImportada: form.baseImportada,
+    fotosQtd: form.fotos.length,
   });
 
   const exportarDxf = () => {
@@ -840,6 +924,9 @@ export function App() {
     utmE: f.utmE,
     utmN: f.utmN,
     entorno: parseEntorno(f.entornoJson),
+    edicao: f.edicaoCroqui,
+    baseImportada: parseBaseImportada(f.baseImportadaJson),
+    fotosQtd: f.fotos.length,
   });
 
   const nomeBaseFicha = (f: Ficha): string => {
@@ -876,13 +963,20 @@ export function App() {
           redesExistentes: f.redesExistentes,
           pecasTipos: f.pecasLista.map((p) => p.tipo),
           entorno: parseEntorno(f.entornoJson),
+          edicao: f.edicaoCroqui,
+          baseImportada: parseBaseImportada(f.baseImportadaJson),
           centroUtm: f.utmE > 0 && f.utmN > 0 ? [f.utmE, f.utmN] : null,
         }}
       />,
     );
 
-  const baixarFolhaDaFicha = (f: Ficha) => {
-    baixar(`${nomeBaseFicha(f)}-folha.html`, htmlFolhaOficial(formDaFicha(f), svgDaFicha(f)), "text/html");
+  const baixarFolhaDaFicha = async (f: Ficha) => {
+    const dataUrls = await fotosDataUrl(f.fotos);
+    baixar(
+      `${nomeBaseFicha(f)}-folha.html`,
+      htmlFolhaOficial(formDaFicha(f), svgDaFicha(f), dataUrls),
+      "text/html",
+    );
   };
 
   const baixarDxfDaFicha = (f: Ficha) => {
@@ -1188,7 +1282,7 @@ export function App() {
     .map((r) => r.ficha)
     .filter((f): f is Ficha => f !== null);
 
-  const baixarZipDoLote = () => {
+  const baixarZipDoLote = async () => {
     if (fichasDoLote.length === 0) return;
     const arquivos: ArquivoZip[] = [];
     const usados = new Map<string, number>();
@@ -1213,22 +1307,37 @@ export function App() {
       else if (r.estado === "erro") relatorio.push(`[erro] ${rotulo} — ${r.detalhe}`);
       else relatorio.push(`[gerando] ${rotulo}`);
     });
-    arquivos.push({ nome: "relatorio-do-lote.txt", conteudo: relatorio.join("\n") + "\n" });
+    // O relatório entra por último (para registrar fotos que falharem).
     for (const f of fichasDoLote) {
       const base = nomeBaseFicha(f);
+      const dataUrls = await fotosDataUrl(f.fotos);
       arquivos.push({
         nome: nomeUnico(`${base}-folha.html`),
-        conteudo: htmlFolhaOficial(formDaFicha(f), svgDaFicha(f)),
+        conteudo: htmlFolhaOficial(formDaFicha(f), svgDaFicha(f), dataUrls),
       });
       const dxf = gerarDxf(fichaDxfDaFicha(f));
       if (validarDxf(dxf).ok) {
         arquivos.push({ nome: nomeUnico(`${base}.dxf`), conteudo: dxf });
       }
+      for (let i = 0; i < f.fotos.length; i++) {
+        const foto = f.fotos[i] as FotoIntervencao;
+        if (!foto.url) continue;
+        try {
+          const bytes = await urlParaBytes(foto.url);
+          arquivos.push({
+            nome: nomeUnico(`${base}-foto-${i + 1}.jpg`),
+            conteudo: bytes,
+          });
+        } catch {
+          relatorio.push(`[foto não incluída] ${base} foto ${i + 1} — falha ao baixar do armazenamento.`);
+        }
+      }
     }
+    arquivos.unshift({ nome: "relatorio-do-lote.txt", conteudo: relatorio.join("\n") + "\n" });
     const carimbo = hoje().replace(/-/g, "");
     baixarBlob(`lote-cadastros-${carimbo}.zip`, gerarZip(arquivos));
     setMsgLote(
-      `ZIP baixado com ${arquivos.length} arquivo(s): relatório do lote + folha A4 (HTML p/ imprimir/PDF) e DXF no padrão Embasa de cada ficha gerada.`,
+      `ZIP baixado com ${arquivos.length} arquivo(s): relatório do lote + folha A4 (HTML p/ imprimir/PDF), DXF no padrão Embasa e fotos da intervenção de cada ficha gerada.`,
     );
   };
 
@@ -1363,6 +1472,130 @@ export function App() {
     }
   };
 
+  // ---------- Foto da intervenção (2) ----------
+  const anexarFotos = async (arquivos: FileList | null) => {
+    if (!arquivos || arquivos.length === 0) return;
+    const lista = Array.from(arquivos);
+    if (form.fotos.length + lista.length > 12) {
+      setMsgFoto("Máximo de 12 fotos por ficha. Remova alguma antes de anexar mais.");
+      return;
+    }
+    setEnviandoFoto(true);
+    setMsgFoto(`Processando ${lista.length} foto(s): comprimindo e lendo data/GPS do EXIF…`);
+    const novas: FotoIntervencao[] = [];
+    const falhas: string[] = [];
+    for (const arquivo of lista) {
+      try {
+        const [exif, comprimida] = await Promise.all([lerExif(arquivo), comprimirFoto(arquivo)]);
+        const envio = await api.uploadFoto({
+          dataBase64: comprimida.dataBase64,
+          mimeType: comprimida.mimeType,
+        });
+        novas.push({
+          id: crypto.randomUUID(),
+          blobKey: envio.blobKey,
+          url: envio.url,
+          legenda: "",
+          dataHora: exif.dataHora || dataHoraLocalDe(new Date(arquivo.lastModified || Date.now())),
+          lat: exif.lat,
+          lon: exif.lon,
+          largura: comprimida.largura,
+          altura: comprimida.altura,
+          tamanhoKb: comprimida.tamanhoKb,
+        });
+      } catch (e) {
+        falhas.push(`${arquivo.name}: ${e instanceof Error ? e.message : "falha ao processar"}`);
+      }
+    }
+    if (novas.length) {
+      setForm((f) => ({ ...f, fotos: [...f.fotos, ...novas].slice(0, 12) }));
+    }
+    setEnviandoFoto(false);
+    setMsgFoto(
+      [
+        novas.length
+          ? `${novas.length} foto(s) anexada(s) e comprimida(s) (${novas.map((f) => `${fmt(f.tamanhoKb, 0)} KB`).join(", ")}). ` +
+            (novas.some((f) => f.lat !== 0)
+              ? "GPS lido do EXIF de pelo menos uma foto."
+              : "Sem GPS no EXIF — informe as coordenadas ou capture o GPS do aparelho em cada foto, se quiser.") +
+            " Salve a ficha para gravar as fotos no cadastro."
+          : "",
+        ...falhas,
+      ]
+        .filter(Boolean)
+        .join(" "),
+    );
+  };
+
+  const setFoto = (id: string, patch: Partial<FotoIntervencao>) =>
+    setForm((f) => ({
+      ...f,
+      fotos: f.fotos.map((foto) => (foto.id === id ? { ...foto, ...patch } : foto)),
+    }));
+
+  const capturarGpsFoto = (id: string) => {
+    if (!navigator.geolocation) {
+      setMsgFoto("Este aparelho/navegador não oferece GPS para a página. Informe latitude/longitude manualmente.");
+      return;
+    }
+    setMsgFoto("Capturando GPS do aparelho…");
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setFoto(id, {
+          lat: Math.round(pos.coords.latitude * 1e7) / 1e7,
+          lon: Math.round(pos.coords.longitude * 1e7) / 1e7,
+        });
+        setMsgFoto("GPS do aparelho aplicado à foto. Salve a ficha para gravar.");
+      },
+      () => setMsgFoto("Não foi possível capturar o GPS (permissão negada ou sinal fraco). Informe manualmente se precisar."),
+      { enableHighAccuracy: true, timeout: 10000 },
+    );
+  };
+
+  // ---------- Importar base da Embasa (6) ----------
+  const importarBase = async (arquivo: File | null) => {
+    if (!arquivo) return;
+    if (arquivo.size > LIMITE_DXF_MB * 1024 * 1024) {
+      setMsgBase(
+        `Arquivo com ${(arquivo.size / 1024 / 1024).toFixed(1)} MB — acima do limite de ${LIMITE_DXF_MB} MB. ` +
+          "Recorte só o entorno da intervenção no AutoCAD (apague o restante da base), exporte o DXF de novo e importe.",
+      );
+      return;
+    }
+    setMsgBase("Lendo o DXF da base…");
+    try {
+      const conteudo = await arquivo.text();
+      const { base, aviso } = importarDxfBase(arquivo.name, conteudo);
+      setForm((f) => ({ ...f, baseImportada: base }));
+      setMsgBase(`${aviso} Salve a ficha para gravar a camada no cadastro.`);
+    } catch (e) {
+      setMsgBase(e instanceof Error ? e.message : "Falha ao importar o DXF da base.");
+    }
+  };
+
+  // ---------- Alertas (8) e histórico (9) da ficha em edição ----------
+  const alertasForm = alertasDaFicha(
+    {
+      ordemServico: form.ordemServico,
+      matriculaSS: form.matriculaSS,
+      tipoServico: tipoEfetivo(form),
+      material: form.material,
+      diametroMm: num(form.diametroMm),
+      trechoM: num(form.trechoM),
+      dataServico: form.dataServico,
+      redesExistentes: form.redesExistentes,
+      utmE: num(form.utmE),
+      utmN: num(form.utmN),
+      fotos: form.fotos,
+      simulacao: form.simulacao,
+    },
+    hoje(),
+  );
+  const historicoForm = useMemo(
+    () => historicoDoLogradouro(fichas, form.logradouro, editingId),
+    [fichas, form.logradouro, editingId],
+  );
+
   const totais = useMemo(() => {
     const metros = fichas.reduce((s, f) => s + f.trechoM, 0);
     const volume = fichas.reduce((s, f) => s + f.escCompM * f.escLargM * f.escProfM, 0);
@@ -1392,6 +1625,7 @@ export function App() {
   }, [fichas]);
 
   const fichasFiltradas = fichas
+    .filter((f) => !soPendencias || alertasDaFicha(f, hoje()).length > 0)
     .filter((f) => {
       const q = busca.trim().toLowerCase();
       if (!q) return true;
@@ -1452,6 +1686,49 @@ export function App() {
         ],
       },
     ];
+    // Camada da base importada (DXF) da ficha selecionada no mapa.
+    const selecionadaBase = mapaSelecionadoId
+      ? fichas.find((f) => f.id === mapaSelecionadoId)
+      : null;
+    const baseMapa = selecionadaBase
+      ? parseBaseImportada(selecionadaBase.baseImportadaJson)
+      : null;
+    if (baseMapa && selecionadaBase) {
+      const featuresBase = baseMapa.entidades
+        .filter((e) => e.tipo === "linha" || e.tipo === "polilinha")
+        .map((e) => ({
+          type: "Feature",
+          properties: { layer: e.layer },
+          geometry: {
+            type: "LineString",
+            coordinates: e.pontos.map((pt) => {
+              const [ee, nn] = pontoBaseParaUtm(baseMapa, pt, [selecionadaBase.utmE, selecionadaBase.utmN]);
+              const { lat, lon } = utmParaLatLon(ee, nn);
+              return [lon, lat];
+            }),
+          },
+        }));
+      if (featuresBase.length) {
+        overlays.push({
+          id: "base-importada",
+          data: { type: "FeatureCollection", features: featuresBase },
+          layers: [
+            {
+              id: "base-importada-linha",
+              type: "line",
+              source: "base-importada",
+              layout: { "line-cap": "round", "line-join": "round" },
+              paint: {
+                "line-color": "#9db3a8",
+                "line-width": 1.6,
+                "line-opacity": 0.9,
+                "line-dasharray": [3, 2],
+              },
+            },
+          ],
+        });
+      }
+    }
     // Perímetro oficial da área de atendimento: quando o arquivo
     // (GeoJSON/KML convertido) for disponibilizado, basta preencher
     // PERIMETRO_UNIDADE_GEOJSON para sobrepor ao mapa base.
@@ -1476,7 +1753,11 @@ export function App() {
       });
     }
     return overlays;
-  }, [mapaFiltradas]);
+  }, [mapaFiltradas, mapaSelecionadoId, fichas]);
+
+  const relatorio = dadosRelatorioMensal(fichas, relatorioMes, relatorioSimulacao, hoje());
+  const relatorioEmpresa =
+    relatorio.fichas.find((f) => f.empreiteira)?.empreiteira ?? form.empreiteira;
 
   const painel = (qual: Aba) => (aba === qual ? "block" : "hidden");
   const mostrarFichaDados = aba === "ficha" || aba === "dados";
@@ -1528,7 +1809,7 @@ export function App() {
             </p>
           ) : null}
 
-          <div className="mt-6 grid grid-cols-3 border-b border-[var(--border)] sm:grid-cols-6" role="tablist" aria-label="Guias do sistema">
+          <div className="mt-6 grid grid-cols-4 border-b border-[var(--border)] sm:grid-cols-7" role="tablist" aria-label="Guias do sistema">
             {([
               ["dashboard", "Dashboard"],
               ["ficha", "Folha e croqui"],
@@ -1536,6 +1817,7 @@ export function App() {
               ["lote", "Gerar em lote"],
               ["registros", `Cadastros executados (${fichas.length})`],
               ["mapa", "Mapa da unidade"],
+              ["relatorio", "Relatório mensal"],
             ] as [Aba, string][]).map(([qual, rotulo]) => (
               <button
                 key={qual}
@@ -1575,6 +1857,43 @@ export function App() {
           {/* ------- Formulário ------- */}
           <section aria-label="Dados do serviço" className={`${aba === "dados" ? "block" : "hidden"} lg:block no-print order-2 min-w-0 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6 lg:order-1`}>
             <div className="flex flex-col gap-6">
+              {alertasForm.length > 0 ? (
+                <div role="status" className="border border-[#e5d3c3] bg-[#fdfaf5] px-3.5 py-3 dark:border-[var(--border)] dark:bg-[var(--surface2)]">
+                  <p className="text-[12px] font-medium tracking-[0.14em] text-[#8a6d4f] uppercase dark:text-[var(--accent-strong)]">
+                    Alertas de qualidade ({alertasForm.length}) — não bloqueiam salvar
+                  </p>
+                  <ul className="mt-2 space-y-1.5 text-[13px] leading-relaxed">
+                    {alertasForm.map((a) => (
+                      <li key={a.codigo}>
+                        <strong className="font-semibold">{a.rotulo}.</strong>{" "}
+                        <span className="text-[var(--dim)]">{a.detalhe}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              ) : (
+                <p role="status" className="border border-[#cfe2f1] bg-[#eef5fa] px-3.5 py-2.5 text-[13px] text-[#43586c] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
+                  Sem alertas de qualidade nesta ficha: georreferenciada, com foto, OS, matrícula e DN conferidos.
+                </p>
+              )}
+              {historicoForm.length > 0 ? (
+                <HistoricoLogradouro
+                  titulo={`Histórico de ${form.logradouro}`}
+                  historico={historicoForm}
+                  atual={{
+                    numeroRef: form.numeroRef,
+                    utmE: num(form.utmE),
+                    utmN: num(form.utmN),
+                    tipoServico: tipoEfetivo(form),
+                  }}
+                  onAbrir={(f) => {
+                    abrirFicha(f);
+                    setExpandidoId(f.id);
+                    setAba("registros");
+                  }}
+                />
+              ) : null}
+
               <SecaoForm titulo="Dados da folha (cabeçalho)">
                 <Campo id="empreiteira" label="Empresa executora" className="col-span-2">
                   <input id="empreiteira" {...FIELDS.saveFicha.empreiteira} className={inputCls} value={form.empreiteira} onChange={(e) => set("empreiteira", e.target.value)} placeholder="Ex.: NOVA BOLANDEIRA II" />
@@ -1782,6 +2101,177 @@ export function App() {
                       coordenadas locais (metros), sem encaixar na base da Embasa.
                     </p>
                   )}
+                </div>
+              </fieldset>
+
+
+              {/* Base da Embasa importada (DXF) */}
+              <fieldset className="border-t border-[var(--border)] pt-5">
+                <legend className="float-left mb-1 w-full text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                  Rede existente da base Embasa (importar DXF)
+                </legend>
+                <div className="clear-both">
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    Exporte do DWG da base o entorno da intervenção em DXF
+                    (AutoCAD: Salvar como → DXF) e importe aqui: a rede
+                    existente vira camada de referência sob o croqui (folha,
+                    SVG e mapa) e entra no DXF exportado nos layers
+                    originais. DWG binário não é lido no navegador. Limite
+                    de {LIMITE_DXF_MB} MB — recorte só o entorno se o arquivo
+                    for grande.
+                  </p>
+                  <label className="mt-2.5 flex min-h-11 cursor-pointer items-center justify-center border border-[var(--border)] px-4 text-sm font-normal">
+                    {form.baseImportada ? "Substituir base importada (DXF)" : "Importar DXF da base"}
+                    <input
+                      type="file"
+                      accept=".dxf,.dwg"
+                      className="sr-only"
+                      aria-label="Importar arquivo DXF da base da Embasa"
+                      onChange={(e) => {
+                        void importarBase(e.target.files?.[0] ?? null);
+                        e.target.value = "";
+                      }}
+                    />
+                  </label>
+                  {form.baseImportada ? (
+                    <div className="mt-3 border border-[#d7e2d9] bg-[#f4f8f4] px-3 py-2.5 dark:border-[var(--border)] dark:bg-[var(--surface2)]">
+                      <p className="text-[13px] leading-relaxed">
+                        <span className="font-medium">{form.baseImportada.nomeArquivo}</span>
+                        {" · "}{form.baseImportada.totalEntidades} entidade(s) ·{" "}
+                        {form.baseImportada.layers.length} layer(s):{" "}
+                        <span className="font-mono text-[12px]">{form.baseImportada.layers.slice(0, 8).join(", ")}</span>
+                        <br />
+                        <span className="text-[var(--dim)]">
+                          Coordenadas {form.baseImportada.coordenadas === "utm" ? "UTM (encaixa na base)" : "locais (ancoradas no ponto da intervenção)"}
+                          {form.baseImportada.truncado ? " · camada limitada pelo tamanho do arquivo" : ""}
+                        </span>
+                      </p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          set("baseImportada", null);
+                          setMsgBase("Base importada removida desta ficha (salve para gravar).");
+                        }}
+                        className="mt-2 min-h-10 border border-[var(--border)] bg-transparent px-3 text-[13px] font-normal"
+                      >
+                        Remover base importada
+                      </button>
+                    </div>
+                  ) : null}
+                  {msgBase ? (
+                    <p role="status" className="mt-2.5 border border-[var(--border)] bg-[var(--surface2)]/60 px-3 py-2.5 text-[13px] leading-relaxed">
+                      {msgBase}
+                    </p>
+                  ) : null}
+                </div>
+              </fieldset>
+
+              {/* Editor do croqui */}
+              <fieldset className="border-t border-[var(--border)] pt-5">
+                <legend className="float-left mb-1 w-full text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                  Editor do croqui (ajuste manual fino)
+                </legend>
+                <div className="clear-both">
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    Com o editor ligado, arraste no croqui (guia Folha e
+                    croqui) o ponto da intervenção, os extremos A/B e o
+                    trecho substituído, cada peça ao longo da via, o rótulo
+                    DN e o círculo de destaque. Os ajustes abaixo fazem o
+                    mesmo com precisão e ficam salvos na ficha — folha, SVG
+                    e DXF respeitam as posições editadas.
+                  </p>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      aria-pressed={editorAtivo}
+                      onClick={() => setEditorAtivo(!editorAtivo)}
+                      className={`min-h-11 border px-4 text-sm ${editorAtivo ? "border-[#bcd4e8] bg-[var(--accent)] font-medium text-[var(--on-accent)] dark:border-[var(--border)]" : "border-[var(--border)] font-normal"}`}
+                    >
+                      Editor do croqui: {editorAtivo ? "ligado" : "desligado"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={!edicaoTemAjuste(form.edicaoCroqui)}
+                      onClick={() => set("edicaoCroqui", null)}
+                      className="min-h-11 border border-[var(--border)] px-4 text-sm font-normal disabled:opacity-50"
+                    >
+                      Voltar ao posicionamento automático
+                    </button>
+                  </div>
+                  <p className="mt-2 text-[12.5px] text-[var(--dim)]" role="status">
+                    {edicaoTemAjuste(form.edicaoCroqui)
+                      ? "Posicionamento editado manualmente (salve a ficha para gravar)."
+                      : "Posicionamento automático."}
+                  </p>
+                  <div className="mt-3 grid grid-cols-2 gap-3">
+                    {([
+                      ["trechoInicioM", "Início do trecho A (m)", -30, 30],
+                      ["trechoFimM", "Fim do trecho B (m)", -30, 30],
+                      ["trechoLateralM", "Trecho — lateral (m)", -10, 10],
+                      ["rotuloAoLongoM", "Rótulo DN — ao longo (m)", -40, 40],
+                      ["rotuloLateralM", "Rótulo DN — lateral (m)", -10, 10],
+                      ["destaqueAoLongoM", "Círculo — ao longo (m)", -40, 40],
+                      ["destaqueLateralM", "Círculo — lateral (m)", -15, 15],
+                      ["destaqueRaioExtraM", "Círculo — raio extra (m)", -10, 40],
+                    ] as [keyof EdicaoCroqui, string, number, number][]).map(([chave, rotulo, min, max]) => {
+                      const valor = (form.edicaoCroqui?.[chave] as number | undefined) ?? 0;
+                      return (
+                        <div key={chave}>
+                          <label htmlFor={`edicao-${chave}`} className={labelCls}>
+                            {rotulo} — <span className="font-mono">{fmt(valor, 1)}</span>
+                          </label>
+                          <input
+                            id={`edicao-${chave}`}
+                            type="range"
+                            min={min}
+                            max={max}
+                            step={0.5}
+                            value={valor}
+                            onChange={(e) =>
+                              set("edicaoCroqui", {
+                                ...(form.edicaoCroqui ?? edicaoVazia()),
+                                [chave]: Number(e.target.value),
+                              })
+                            }
+                            className="w-full accent-[var(--obra)]"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+                  {form.pecasLista.length > 0 ? (
+                    <div className="mt-3">
+                      <span className={labelCls}>Peças ao longo da via (m a partir da posição automática)</span>
+                      <div className="grid grid-cols-2 gap-3">
+                        {form.pecasLista.map((peca, i) => {
+                          const valor = form.edicaoCroqui?.pecasM[i] ?? 0;
+                          return (
+                            <div key={i}>
+                              <label htmlFor={`edicao-peca-${i}`} className={labelCls}>
+                                {i + 1}. {peca.tipo} — <span className="font-mono">{fmt(valor, 1)} m</span>
+                              </label>
+                              <input
+                                id={`edicao-peca-${i}`}
+                                type="range"
+                                min={-20}
+                                max={20}
+                                step={0.5}
+                                value={valor}
+                                onChange={(e) => {
+                                  const base = form.edicaoCroqui ?? edicaoVazia();
+                                  const pecasM = [...base.pecasM];
+                                  while (pecasM.length <= i) pecasM.push(0);
+                                  pecasM[i] = Number(e.target.value);
+                                  set("edicaoCroqui", { ...base, pecasM });
+                                }}
+                                className="w-full accent-[var(--obra)]"
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
               </fieldset>
 
@@ -2028,6 +2518,145 @@ export function App() {
                 </Campo>
               </SecaoForm>
 
+
+              {/* Foto da intervenção */}
+              <fieldset className="border-t border-[var(--border)] pt-5">
+                <legend className="float-left mb-1 w-full text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                  Foto da intervenção ({form.fotos.length}/12)
+                </legend>
+                <div className="clear-both">
+                  <p className="text-[13px] leading-relaxed text-[var(--dim)]">
+                    Anexe fotos da vala aberta e da peça instalada. A foto é
+                    comprimida no aparelho antes de enviar; data/hora e GPS
+                    são lidos do EXIF quando existem. As fotos aparecem na
+                    folha gerada e entram no zip do lote.
+                  </p>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <label className="flex min-h-11 cursor-pointer items-center border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+                      {enviandoFoto ? "Enviando…" : "Tirar foto (câmera)"}
+                      <input
+                        type="file"
+                        accept="image/*"
+                        capture="environment"
+                        className="sr-only"
+                        aria-label="Tirar foto da intervenção com a câmera"
+                        disabled={enviandoFoto}
+                        onChange={(e) => {
+                          void anexarFotos(e.target.files);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                    <label className="flex min-h-11 cursor-pointer items-center border border-[var(--border)] px-4 text-sm font-normal">
+                      Escolher da galeria
+                      <input
+                        type="file"
+                        accept="image/*"
+                        multiple
+                        className="sr-only"
+                        aria-label="Escolher fotos da intervenção da galeria"
+                        disabled={enviandoFoto}
+                        onChange={(e) => {
+                          void anexarFotos(e.target.files);
+                          e.target.value = "";
+                        }}
+                      />
+                    </label>
+                  </div>
+                  {msgFoto ? (
+                    <p role="status" className="mt-2.5 border border-[var(--border)] bg-[var(--surface2)]/60 px-3 py-2.5 text-[13px] leading-relaxed">
+                      {msgFoto}
+                    </p>
+                  ) : null}
+                  <div className="mt-3 flex flex-col gap-3">
+                    {form.fotos.map((foto, i) => (
+                      <div key={foto.id} className="border border-[var(--border)] bg-[var(--surface2)]/50 p-2.5">
+                        <div className="flex gap-3">
+                          {foto.url ? (
+                            <img
+                              src={foto.url}
+                              alt={foto.legenda || `Foto ${i + 1} da intervenção em ${form.logradouro}`}
+                              className="h-24 w-24 shrink-0 border border-[var(--border)] object-cover"
+                            />
+                          ) : null}
+                          <div className="min-w-0 flex-1">
+                            <label className="block">
+                              <span className={labelCls}>Legenda da foto {i + 1}</span>
+                              <input
+                                aria-label={`Legenda da foto ${i + 1}`}
+                                className={inputPequenoCls}
+                                value={foto.legenda}
+                                maxLength={200}
+                                onChange={(e) => setFoto(foto.id, { legenda: e.target.value })}
+                                placeholder="Ex.: vala aberta, luva DN63 instalada"
+                              />
+                            </label>
+                            <p className="mt-1.5 font-mono text-[11.5px] text-[var(--dim)]">
+                              {foto.largura}×{foto.altura} · {fmt(foto.tamanhoKb, 0)} KB
+                              {foto.lat !== 0 ? ` · GPS ${foto.lat.toFixed(6)}, ${foto.lon.toFixed(6)}` : " · sem GPS"}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => set("fotos", form.fotos.filter((f) => f.id !== foto.id))}
+                              className="mt-1.5 min-h-9 border border-[var(--border)] px-3 text-[13px] font-normal text-[#b08a6a]"
+                            >
+                              Remover foto
+                            </button>
+                          </div>
+                        </div>
+                        <div className="mt-2.5 grid grid-cols-2 gap-2">
+                          <label className="block">
+                            <span className={labelCls}>Data/hora da foto</span>
+                            <input
+                              type="datetime-local"
+                              aria-label={`Data e hora da foto ${i + 1}`}
+                              className={`${inputPequenoCls} font-mono`}
+                              value={foto.dataHora}
+                              onChange={(e) => setFoto(foto.id, { dataHora: e.target.value })}
+                            />
+                          </label>
+                          <div className="flex items-end">
+                            <button
+                              type="button"
+                              onClick={() => capturarGpsFoto(foto.id)}
+                              className="min-h-10 w-full border border-[var(--border)] px-3 text-[13px] font-normal"
+                            >
+                              Capturar GPS do aparelho
+                            </button>
+                          </div>
+                          <label className="block">
+                            <span className={labelCls}>Latitude da foto</span>
+                            <input
+                              aria-label={`Latitude da foto ${i + 1}`}
+                              className={`${inputPequenoCls} font-mono`}
+                              value={foto.lat ? String(foto.lat) : ""}
+                              placeholder="Ex.: -12.995701"
+                              onChange={(e) => setFoto(foto.id, { lat: num(e.target.value) })}
+                            />
+                          </label>
+                          <label className="block">
+                            <span className={labelCls}>Longitude da foto</span>
+                            <input
+                              aria-label={`Longitude da foto ${i + 1}`}
+                              className={`${inputPequenoCls} font-mono`}
+                              value={foto.lon ? String(foto.lon) : ""}
+                              placeholder="Ex.: -38.445593"
+                              onChange={(e) => setFoto(foto.id, { lon: num(e.target.value) })}
+                            />
+                          </label>
+                        </div>
+                      </div>
+                    ))}
+                    {form.fotos.length === 0 ? (
+                      <p className="border border-dashed border-[var(--border)] px-3 py-4 text-center text-[13px] text-[var(--dim)]">
+                        Nenhuma foto anexada — a fiscalização costuma pedir a
+                        evidência fotográfica da vala/peça.
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+              </fieldset>
+
               <button
                 type="button"
                 onClick={tentarSalvar}
@@ -2042,7 +2671,7 @@ export function App() {
           {/* ------- Folha oficial ------- */}
           <section aria-label="Folha de cadastro no padrão Embasa" className={`${aba === "ficha" ? "block" : "hidden"} lg:block order-1 min-w-0 lg:order-2 lg:sticky lg:top-[68px]`}>
             <div className="no-print mb-2.5 flex flex-wrap gap-2">
-              <button type="button" onClick={baixarFicha} className="border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+              <button type="button" onClick={() => void baixarFicha()} className="border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
                 Baixar folha (HTML p/ imprimir/PDF)
               </button>
               <button type="button" onClick={baixarCroqui} className="border border-[var(--border)] bg-transparent px-4 text-sm font-normal">
@@ -2056,9 +2685,29 @@ export function App() {
                   ? `DXF em UTM real · E ${fmtCoord(num(form.utmE))} · N ${fmtCoord(num(form.utmN))}`
                   : "DXF em coordenadas locais (sem georreferenciamento)"}
               </span>
+              <button
+                type="button"
+                aria-pressed={editorAtivo}
+                onClick={() => setEditorAtivo(!editorAtivo)}
+                className={`border px-4 text-sm ${editorAtivo ? "border-[#bcd4e8] bg-[var(--accent)] font-medium text-[var(--on-accent)] dark:border-[var(--border)]" : "border-[var(--border)] bg-transparent font-normal"}`}
+              >
+                Editor do croqui: {editorAtivo ? "ligado" : "desligado"}
+              </button>
+              {edicaoTemAjuste(form.edicaoCroqui) ? (
+                <button type="button" onClick={() => set("edicaoCroqui", null)} className="border border-[var(--border)] bg-transparent px-4 text-sm font-normal">
+                  Voltar ao automático
+                </button>
+              ) : null}
               <button type="button" onClick={() => setAba("dados")} className="border border-[var(--border)] bg-transparent px-4 text-sm font-normal lg:hidden">
                 Editar dados
               </button>
+              {editorAtivo ? (
+                <span className="flex w-full items-center text-[12.5px] leading-relaxed text-[var(--dim)]">
+                  Arraste o ponto da intervenção, A/B, o trecho, as peças, o
+                  rótulo DN e a alça do círculo de destaque. Ajustes finos
+                  por controle deslizante ficam em Dados → Editor do croqui.
+                </span>
+              ) : null}
             </div>
             <FolhaOficial form={form} croquiData={croquiData} croquiRef={croquiRef} />
           </section>
@@ -2318,7 +2967,7 @@ export function App() {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => baixarFolhaDaFicha(resultado.ficha as Ficha)}
+                                onClick={() => void baixarFolhaDaFicha(resultado.ficha as Ficha)}
                                 className="min-h-9 border border-[var(--border)] px-3 text-[13px] font-normal"
                               >
                                 Folha
@@ -2371,7 +3020,7 @@ export function App() {
                 {fichasDoLote.length > 0 && !gerandoLote ? (
                   <button
                     type="button"
-                    onClick={baixarZipDoLote}
+                    onClick={() => void baixarZipDoLote()}
                     className="min-h-12 border border-[#bcd4e8] bg-[var(--accent)] px-5 text-[15px] font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
                   >
                     Baixar tudo (.zip) — {fichasDoLote.length} folha(s) + DXF(s)
@@ -2405,7 +3054,33 @@ export function App() {
               onChange={(e) => setBusca(e.target.value)}
               placeholder="Buscar OS, matrícula, bairro, rua, serviço…"
             />
+            <button
+              type="button"
+              aria-pressed={soPendencias}
+              onClick={() => setSoPendencias(!soPendencias)}
+              className={`min-h-11 border px-3.5 text-sm ${soPendencias ? "border-[#d9bda6] bg-[#faf3ec] font-medium text-[#7a5c44] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]" : "border-[var(--border)] font-normal"}`}
+            >
+              Só com pendências
+            </button>
           </div>
+          <p className="mt-2 text-[12.5px] text-[var(--dim)]">
+            Clique no logradouro de uma linha para ver o histórico completo
+            daquela rua (reincidência de vazamento em destaque). A coluna OS
+            sinaliza os alertas de qualidade de cada cadastro.
+          </p>
+          {busca.trim() && historicoDoLogradouro(fichas, busca).length > 0 ? (
+            <div className="mt-4">
+              <HistoricoLogradouro
+                titulo={`Histórico de ${busca.trim()}`}
+                historico={historicoDoLogradouro(fichas, busca)}
+                onAbrir={(f) => {
+                  abrirFicha(f);
+                  setExpandidoId(f.id);
+                  setAba("registros");
+                }}
+              />
+            </div>
+          ) : null}
 
           {fichas.length > 0 ? (
             <div className="mt-4 grid gap-4 sm:grid-cols-3">
@@ -2466,6 +3141,7 @@ export function App() {
                         f.pecasLista.find((p) => p.referencia)?.referencia ||
                         "—";
                       const expandido = expandidoId === f.id;
+                      const alertas = alertasDaFicha(f, hoje());
                       return (
                         <tr
                           key={f.id}
@@ -2478,15 +3154,42 @@ export function App() {
                                 SIMULAÇÃO
                               </span>
                             ) : null}
+                            {alertas.length > 0 ? (
+                              <span
+                                title={alertas.map((a) => a.rotulo).join("; ")}
+                                className="mt-1 block w-fit border border-[#e5d3c3] bg-[#fdfaf5] px-1.5 py-0.5 font-sans text-[10.5px] font-semibold tracking-wide text-[#8a6d4f] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]"
+                              >
+                                ⚠ {alertas.length} pendência{alertas.length === 1 ? "" : "s"}
+                              </span>
+                            ) : (
+                              <span className="mt-1 block w-fit border border-[#d7e2d9] bg-[#f4f8f4] px-1.5 py-0.5 font-sans text-[10.5px] font-medium tracking-wide text-[#5c7263] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]">
+                                ✓ completo
+                              </span>
+                            )}
                           </td>
                           <td className="px-3 py-2.5 font-mono text-[13px]">{f.matriculaSS || "—"}</td>
                           <td className="px-3 py-2.5 text-[13.5px]">{f.bairro || "—"}</td>
                           <td className="px-3 py-2.5 text-[13.5px] font-medium">
-                            {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""}
+                            <button
+                              type="button"
+                              onClick={() => setBusca(f.logradouro)}
+                              aria-label={`Ver histórico de ${f.logradouro}`}
+                              className="min-h-0 text-left font-medium text-[var(--accent-strong)] underline decoration-[#cfe2f1] underline-offset-4"
+                            >
+                              {f.logradouro}
+                            </button>
+                            {f.numeroRef ? `, nº ${f.numeroRef}` : ""}
                             <span className="block font-mono text-[12px] font-normal text-[var(--dim)]">
                               DN{fmt(f.diametroMm, 0)} {f.material} · {fmt(f.trechoM)} m
                               {f.utmE > 0 ? " · georreferenciado" : " · sem localização"}
+                              {f.fotos.length > 0 ? ` · ${f.fotos.length} foto(s)` : " · sem foto"}
+                              {f.baseImportadaJson ? " · base importada" : ""}
                             </span>
+                            {alertas.length > 0 ? (
+                              <span className="block text-[12px] font-normal text-[#8a6d4f]">
+                                {alertas.map((a) => a.rotulo).join(" · ")}
+                              </span>
+                            ) : null}
                           </td>
                           <td className="px-3 py-2.5 text-[13.5px]">{referencia}</td>
                           <td className="px-3 py-2.5 text-[13.5px]">{f.tipoServico}</td>
@@ -2527,7 +3230,7 @@ export function App() {
           {expandidoId !== null && editingId === expandidoId ? (
             <div className="mt-4 border border-[var(--border)] bg-[var(--surface2)]/40 p-3 sm:p-4">
               <div className="mb-3 flex flex-wrap gap-2">
-                <button type="button" onClick={baixarFicha} className="border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
+                <button type="button" onClick={() => void baixarFicha()} className="border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]">
                   Baixar folha A4 (HTML p/ PDF)
                 </button>
                 <button type="button" onClick={baixarCroqui} className="border border-[var(--border)] bg-transparent px-3.5 text-sm font-normal">
@@ -2554,6 +3257,31 @@ export function App() {
                   </button>
                 )}
               </div>
+              {alertasForm.length > 0 ? (
+                <p role="status" className="mb-3 border border-[#e5d3c3] bg-[#fdfaf5] px-3.5 py-2.5 text-[13px] leading-relaxed dark:border-[var(--border)] dark:bg-[var(--surface)]">
+                  <strong className="font-semibold">Pendências desta ficha:</strong>{" "}
+                  {alertasForm.map((a) => a.rotulo).join(" · ")}. Corrija em Editar — os alertas somem conforme você completa.
+                </p>
+              ) : null}
+              {historicoForm.length > 0 ? (
+                <div className="mb-3">
+                  <HistoricoLogradouro
+                    titulo={`Histórico de ${form.logradouro}`}
+                    historico={historicoForm}
+                    atual={{
+                      numeroRef: form.numeroRef,
+                      utmE: num(form.utmE),
+                      utmN: num(form.utmN),
+                      tipoServico: tipoEfetivo(form),
+                    }}
+                    onAbrir={(f) => {
+                      abrirFicha(f);
+                      setExpandidoId(f.id);
+                      setAba("registros");
+                    }}
+                  />
+                </div>
+              ) : null}
               <FolhaOficial form={form} croquiData={croquiData} croquiRef={croquiRef} />
             </div>
           ) : null}
@@ -2656,13 +3384,47 @@ export function App() {
                     {dataBr(mapaSelecionada.dataServico)} · equipe {mapaSelecionada.equipe || "—"} ·{" "}
                     DN{fmt(mapaSelecionada.diametroMm, 0)} {mapaSelecionada.material} · {fmt(mapaSelecionada.trechoM)} m
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => { abrirFicha(mapaSelecionada); setExpandidoId(mapaSelecionada.id); setAba("registros"); }}
-                    className="mt-2.5 min-h-10 border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
-                  >
-                    Abrir ficha completa
-                  </button>
+                  <div className="mt-2.5 flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { abrirFicha(mapaSelecionada); setExpandidoId(mapaSelecionada.id); setAba("registros"); }}
+                      className="min-h-10 border border-[#bcd4e8] bg-[var(--accent)] px-3.5 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                    >
+                      Abrir ficha completa
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => { setBusca(mapaSelecionada.logradouro); setAba("registros"); }}
+                      className="min-h-10 border border-[var(--border)] bg-transparent px-3.5 text-sm font-normal"
+                    >
+                      Histórico desta rua
+                    </button>
+                  </div>
+                  {mapaSelecionada.baseImportadaJson ? (
+                    <p className="mt-2 text-[12.5px] text-[var(--dim)]">
+                      Linha tracejada verde: rede existente importada da base
+                      (DXF) desta ficha.
+                    </p>
+                  ) : null}
+                  {historicoDoLogradouro(fichas, mapaSelecionada.logradouro, mapaSelecionada.id).length > 0 ? (
+                    <div className="mt-3">
+                      <HistoricoLogradouro
+                        titulo={`Outras intervenções em ${mapaSelecionada.logradouro}`}
+                        historico={historicoDoLogradouro(fichas, mapaSelecionada.logradouro, mapaSelecionada.id)}
+                        atual={{
+                          numeroRef: mapaSelecionada.numeroRef,
+                          utmE: mapaSelecionada.utmE,
+                          utmN: mapaSelecionada.utmN,
+                          tipoServico: mapaSelecionada.tipoServico,
+                        }}
+                        onAbrir={(f) => {
+                          abrirFicha(f);
+                          setExpandidoId(f.id);
+                          setAba("registros");
+                        }}
+                      />
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>
@@ -2698,6 +3460,196 @@ export function App() {
               )}
             </aside>
           </div>
+        </section>
+
+
+        {/* ------- Relatório mensal ------- */}
+        <section aria-label="Relatório mensal de produção" className={`${painel("relatorio")} no-print mt-6 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6`}>
+          <div className="flex flex-wrap items-center gap-3">
+            <h2 className="flex-1 text-lg font-medium text-[var(--text)]">
+              Relatório mensal — {relatorio.rotuloMes}
+            </h2>
+            <Campo id="relatorioMes" label="Mês do relatório">
+              <input
+                id="relatorioMes"
+                aria-label="Mês do relatório"
+                type="month"
+                className={inputCls}
+                value={relatorioMes}
+                onChange={(e) => e.target.value && setRelatorioMes(e.target.value)}
+              />
+            </Campo>
+            <label className="flex min-h-11 items-center gap-2.5 pt-5 text-sm font-normal">
+              <input
+                type="checkbox"
+                aria-label="Incluir simulação no relatório"
+                checked={relatorioSimulacao}
+                onChange={(e) => setRelatorioSimulacao(e.target.checked)}
+                className="h-5 w-5 accent-[var(--accent)]"
+              />
+              Incluir simulação
+            </label>
+            <button
+              type="button"
+              onClick={() =>
+                baixar(
+                  `relatorio-mensal-${relatorioMes}.html`,
+                  htmlRelatorioMensal(relatorio, relatorioEmpresa),
+                  "text/html",
+                )
+              }
+              className="mt-5 min-h-11 border border-[#bcd4e8] bg-[var(--accent)] px-4 text-sm font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+            >
+              Baixar relatório (HTML p/ imprimir/PDF)
+            </button>
+          </div>
+          <p className="mt-2 max-w-3xl text-sm leading-relaxed text-[var(--dim)]">
+            Produção do mês pronta para a medição do contrato: totais,
+            evolução por dia, metros acumulados, produção por equipe, bairro
+            e tipo de serviço, e a lista dos cadastros com OS. Abra o arquivo
+            baixado e imprima ou salve em PDF pelo navegador.
+            {!relatorioSimulacao && fichas.some((f) => f.simulacao && f.dataServico.startsWith(relatorioMes))
+              ? " Registros de simulação deste mês estão fora do relatório."
+              : ""}
+          </p>
+
+          <div className="mt-5 grid grid-cols-2 gap-x-6 gap-y-5 border border-[var(--border)] bg-[var(--surface2)]/40 p-4 sm:grid-cols-4">
+            {[
+              { rotulo: "Cadastros no mês", valor: String(relatorio.total) },
+              { rotulo: "Metros substituídos", valor: `${fmt(relatorio.metros)} m` },
+              { rotulo: "Volume escavado", valor: `${fmt(relatorio.volume)} m³` },
+              { rotulo: "Georreferenciados", valor: `${relatorio.georreferenciados}/${relatorio.total}` },
+              { rotulo: "Com foto da intervenção", valor: `${relatorio.comFoto}/${relatorio.total}` },
+              { rotulo: "Alertas de qualidade", valor: String(relatorio.pendencias) },
+              { rotulo: "Bairros atendidos", valor: String(relatorio.porBairro.length) },
+              { rotulo: "Equipes", valor: String(relatorio.porEquipe.length) },
+            ].map((item) => (
+              <div key={item.rotulo} className="border-t border-[var(--border)] pt-3">
+                <div className="font-mono text-[21px] leading-none">{item.valor}</div>
+                <div className="mt-2 text-[12px] text-[var(--dim)]">{item.rotulo}</div>
+              </div>
+            ))}
+          </div>
+
+          {relatorio.total === 0 ? (
+            <p className="mt-4 border border-dashed border-[var(--border)] px-4 py-8 text-center text-[15px] text-[var(--dim)]">
+              Nenhum cadastro com data de serviço em {relatorio.rotuloMes}.
+              Escolha outro mês ou gere cadastros em lote.
+            </p>
+          ) : (
+            <>
+              <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                <div className="border border-[var(--border)] p-4">
+                  <h3 className="text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                    Cadastros por dia do mês
+                  </h3>
+                  <div
+                    className="mt-2"
+                    dangerouslySetInnerHTML={{
+                      __html: graficoLinhasSvg(
+                        relatorio.porDia.map((d) => ({ rotulo: String(d.dia), valor: d.qtd })),
+                        "#5f7d95",
+                        "cadastros",
+                      ),
+                    }}
+                  />
+                </div>
+                <div className="border border-[var(--border)] p-4">
+                  <h3 className="text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                    Metros substituídos acumulados
+                  </h3>
+                  <div
+                    className="mt-2"
+                    dangerouslySetInnerHTML={{
+                      __html: graficoLinhasSvg(
+                        relatorio.porDia.map((d) => ({ rotulo: String(d.dia), valor: d.metrosAcumulados })),
+                        "#c49a78",
+                        "m acumulados",
+                      ),
+                    }}
+                  />
+                </div>
+              </div>
+
+              <div className="mt-4 grid gap-4 lg:grid-cols-3">
+                {([
+                  ["Produção por equipe", relatorio.porEquipe],
+                  ["Produção por bairro", relatorio.porBairro],
+                  ["Produção por tipo de serviço", relatorio.porServico],
+                ] as const).map(([titulo, grupos]) => (
+                  <div key={titulo} className="border border-[var(--border)] p-4">
+                    <h3 className="text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                      {titulo}
+                    </h3>
+                    <ul className="mt-3 space-y-2.5">
+                      {grupos.map((g) => (
+                        <li key={g.nome} className="flex items-baseline justify-between gap-3 text-[13.5px]">
+                          <span className="min-w-0 truncate">{g.nome}</span>
+                          <span className="shrink-0 font-mono text-[12.5px] text-[var(--dim)]">
+                            {g.qtd} cad. · {fmt(g.metros)} m · {fmt(g.volume)} m³
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ))}
+              </div>
+
+              <h3 className="mt-6 text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+                Cadastros do mês ({relatorio.total})
+              </h3>
+              <div className="mt-3 overflow-x-auto border border-[var(--border)]">
+                <table className="w-full min-w-[900px] border-collapse text-left">
+                  <thead>
+                    <tr className="bg-[var(--surface2)]/70">
+                      {["OS", "Data", "Logradouro", "Bairro", "Serviço", "Equipe", "Rede", "Trecho", "Geo", "Fotos", ""].map((h) => (
+                        <th key={h} className="border-b border-[var(--border)] px-3 py-2.5 text-[11px] font-medium tracking-[0.12em] text-[var(--dim)] uppercase">
+                          {h}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {relatorio.fichas.map((f) => {
+                      const ficha = fichas.find((x) => x.id === f.id);
+                      return (
+                        <tr key={f.id} className="border-b border-[var(--border)] align-top">
+                          <td className="px-3 py-2.5 font-mono text-[13px]">{f.ordemServico || "—"}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px] whitespace-nowrap">{dataBr(f.dataServico)}</td>
+                          <td className="px-3 py-2.5 text-[13.5px] font-medium">
+                            {f.logradouro}{f.numeroRef ? `, nº ${f.numeroRef}` : ""}
+                          </td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.bairro || "—"}</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.tipoServico}</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.equipe || "—"}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px] whitespace-nowrap">DN{fmt(f.diametroMm, 0)} {f.material}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px] whitespace-nowrap">{fmt(f.trechoM)} m</td>
+                          <td className="px-3 py-2.5 text-[13.5px]">{f.utmE > 0 ? "sim" : "não"}</td>
+                          <td className="px-3 py-2.5 font-mono text-[13px]">{f.fotos.length || "—"}</td>
+                          <td className="px-3 py-2.5 whitespace-nowrap">
+                            {ficha ? (
+                              <button
+                                type="button"
+                                aria-label={`Abrir ficha de ${f.logradouro}`}
+                                onClick={() => {
+                                  abrirFicha(ficha);
+                                  setExpandidoId(ficha.id);
+                                  setAba("registros");
+                                }}
+                                className="min-h-9 border border-[#bcd4e8] bg-[var(--accent)] px-3 text-[13px] font-medium text-[var(--on-accent)] dark:border-[var(--border)]"
+                              >
+                                Abrir
+                              </button>
+                            ) : null}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
         </section>
 
         <details className="no-print mt-5 border border-[var(--border)] bg-[var(--surface)] p-4 sm:p-6">
@@ -2746,6 +3698,71 @@ export function App() {
           </div>
         </details>
       </main>
+    </div>
+  );
+}
+
+
+function HistoricoLogradouro({
+  titulo,
+  historico,
+  atual,
+  onAbrir,
+}: {
+  titulo: string;
+  historico: Ficha[];
+  atual?: { numeroRef: string; utmE: number; utmN: number; tipoServico: string } | null;
+  onAbrir: (ficha: Ficha) => void;
+}) {
+  const reincidencia = analisarReincidencia(historico, atual ?? null);
+  return (
+    <div className="border border-[var(--border)] bg-[var(--surface)] p-3.5">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <h3 className="text-[12px] font-medium tracking-[0.14em] text-[var(--accent-strong)] uppercase">
+          {titulo}
+        </h3>
+        <span className="font-mono text-[12px] text-[var(--dim)]">
+          {historico.length} intervenção(ões) registrada(s)
+        </span>
+      </div>
+      <p
+        role="status"
+        className={`mt-2 border px-3 py-2 text-[13px] leading-relaxed ${
+          reincidencia.mesmoTrecho
+            ? "border-[#e5d3c3] bg-[#fdfaf5] text-[#7a5c44] dark:border-[var(--border)] dark:bg-[var(--surface2)] dark:text-[var(--text)]"
+            : "border-[var(--border)] bg-[var(--surface2)]/50 text-[var(--dim)]"
+        }`}
+      >
+        {reincidencia.mesmoTrecho ? <strong className="font-semibold">⚠ </strong> : null}
+        {reincidencia.detalhe}
+      </p>
+      <ul className="mt-2 divide-y divide-[var(--border)]">
+        {historico.map((f) => (
+          <li key={f.id} className="flex flex-wrap items-center gap-x-3 gap-y-1 py-2">
+            <span className="min-w-0 flex-1">
+              <span className="block truncate text-[13.5px] font-medium">
+                {f.simulacao ? "SIMULAÇÃO · " : ""}
+                {dataBr(f.dataServico)} · {f.tipoServico}
+                {f.numeroRef ? ` · nº ${f.numeroRef}` : ""}
+                {f.bairro ? ` · ${f.bairro}` : ""}
+              </span>
+              <span className="block font-mono text-[12px] text-[var(--dim)]">
+                {f.ordemServico ? `OS ${f.ordemServico} · ` : ""}
+                DN{fmt(f.diametroMm, 0)} {f.material} · {fmt(f.trechoM)} m · equipe {f.equipe || "—"}
+                {f.fotos.length > 0 ? ` · ${f.fotos.length} foto(s)` : ""}
+              </span>
+            </span>
+            <button
+              type="button"
+              onClick={() => onAbrir(f)}
+              aria-label={`Abrir cadastro de ${dataBr(f.dataServico)} em ${f.logradouro}`}
+              className="min-h-9 border border-[var(--border)] px-3 text-[13px] font-normal"
+            >
+              Abrir
+            </button>
+          </li>
+        ))}
+      </ul>
     </div>
   );
 }
@@ -2927,6 +3944,15 @@ function FolhaOficial({
           <span className="flex h-[18px] w-[18px] items-center justify-center border border-[#5f7d95] text-[10px] font-semibold text-[#43586c]" style={{ borderRadius: "50%" }}>A</span>
           Pontos A · B · A1 · B1
         </span>
+        {form.baseImportada ? (
+          <span className="flex items-center gap-2">
+            <svg width="32" height="8" aria-hidden="true"><line x1="1" y1="4" x2="31" y2="4" stroke="#9db3a8" strokeWidth="2" strokeDasharray="5 3" /></svg>
+            Rede existente importada da base ({form.baseImportada.nomeArquivo})
+          </span>
+        ) : null}
+        {edicaoTemAjuste(form.edicaoCroqui) ? (
+          <span>Posicionamento ajustado manualmente no editor do croqui.</span>
+        ) : null}
       </div>
       <p className="mt-2 text-[11.5px] leading-relaxed text-[#6b7c8c]">
         {form.geoFonte && num(form.utmE) > 0 ? (
@@ -3088,6 +4114,40 @@ function FolhaOficial({
         </table>
       </div>
 
+      {form.fotos.length > 0 ? (
+        <>
+          <TituloFolha icone="observacao">Registro fotográfico da intervenção</TituloFolha>
+          <div className="grid grid-cols-2 gap-3 md:grid-cols-3">
+            {form.fotos.map((foto, i) => (
+              <figure key={foto.id} className="border border-[#e6edf3] bg-[#fbfcfe]">
+                {foto.url ? (
+                  <img
+                    src={foto.url}
+                    alt={foto.legenda || `Foto ${i + 1} da intervenção em ${form.logradouro}`}
+                    className="aspect-[4/3] w-full object-cover"
+                  />
+                ) : null}
+                <figcaption className="px-2.5 py-2 text-[11px] leading-relaxed text-[#6b7c8c]">
+                  <span className="font-medium text-[#43586c]">
+                    {foto.legenda || `Foto ${i + 1}`}
+                  </span>
+                  <br />
+                  {dataHoraBr(foto.dataHora)}
+                  {foto.lat !== 0 ? (
+                    <>
+                      <br />
+                      <span className="font-mono">
+                        GPS {foto.lat.toFixed(6)}, {foto.lon.toFixed(6)}
+                      </span>
+                    </>
+                  ) : null}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        </>
+      ) : null}
+
       {form.responsavelObra.trim() ? (
         <div className="mt-8 flex flex-wrap items-end justify-between gap-4 border-t border-[#dbe7f1] pt-4">
           <div>
@@ -3124,7 +4184,7 @@ function simboloSvg(tipo: string): string {
   return `<svg width="44" height="30" viewBox="0 0 44 30" xmlns="http://www.w3.org/2000/svg"><path d="${caminhoSvgSimbolo(def, cx, cy, escala)}" fill="none" stroke="#5f7d95" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
 }
 
-function htmlFolhaOficial(form: Form, svgCroqui: string): string {
+function htmlFolhaOficial(form: Form, svgCroqui: string, fotosDataUrl?: Map<string, string>): string {
   const e = escaparHtml;
   const endereco = `${form.logradouro}${form.numeroRef ? `, ${form.numeroRef}` : ""}${form.bairro ? ` — ${form.bairro}` : ""}`;
   const celula = (rotulo: string, valor: string, span = 1) =>
@@ -3231,6 +4291,15 @@ ${tabela(
       ...(form.pecasLista.some((x) => x.prof.trim()) ? [e(p.prof)] : []),
     ]),
   )}
+${form.fotos.length > 0
+    ? `${titulo("Registro fotográfico da intervenção")}<div style="display:grid;grid-template-columns:repeat(3,1fr);gap:10px">${form.fotos
+        .map((foto, i) => {
+          const src = fotosDataUrl?.get(foto.blobKey) ?? foto.url;
+          return `<figure style="margin:0;border:1px solid #e6edf3;background:#fbfcfe">${src ? `<img src="${escaparHtml(src)}" alt="${e(foto.legenda || `Foto ${i + 1} da intervenção`)}" style="width:100%;aspect-ratio:4/3;object-fit:cover;display:block">` : ""}<figcaption style="padding:7px 9px;font-size:11px;color:#6b7c8c"><strong style="color:#43586c">${e(foto.legenda || `Foto ${i + 1}`)}</strong><br>${e(dataHoraBr(foto.dataHora))}${foto.lat !== 0 ? `<br><span style="font-family:monospace">GPS ${foto.lat.toFixed(6)}, ${foto.lon.toFixed(6)}</span>` : ""}</figcaption></figure>`;
+        })
+        .join("")}</div>`
+    : ""}
+${form.baseImportada ? `<div class="legenda-croqui" style="margin-top:14px">Camada de referência importada da base da Embasa: ${e(form.baseImportada.nomeArquivo)} (${form.baseImportada.totalEntidades} entidades, layers originais ${e(form.baseImportada.layers.slice(0, 8).join(", "))}).</div>` : ""}
 ${form.responsavelObra.trim()
     ? `<div style="margin-top:26px;border-top:1px solid #dbe7f1;padding-top:14px"><div style="font-size:9px;letter-spacing:2px;text-transform:uppercase;color:#93a5b5">Responsável pela obra / fiscalização</div><div style="display:inline-block;margin-top:26px;border-top:1px solid #b9c9d6;padding-top:6px;font-size:13px;font-weight:600;text-transform:uppercase">${e(form.responsavelObra)}${form.responsavelFuncao.trim() ? ` <span style="font-weight:400;color:#6b7c8c">· ${e(form.responsavelFuncao)}</span>` : ""}</div></div>`
     : ""}

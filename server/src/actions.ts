@@ -21,6 +21,33 @@ const pontoSchema = z.object({
   comp: z.string().trim().max(20).default(""),
 });
 
+const fotoSchema = z.object({
+  id: z.string().trim().min(1).max(80),
+  blobKey: z.string().trim().min(1).max(200),
+  legenda: z.string().trim().max(200).default(""),
+  dataHora: z.string().trim().max(30).default(""),
+  lat: z.number().min(-90).max(90).default(0),
+  lon: z.number().min(-180).max(180).default(0),
+  largura: z.number().int().min(0).max(20000).default(0),
+  altura: z.number().int().min(0).max(20000).default(0),
+  tamanhoKb: z.number().min(0).max(100000).default(0),
+});
+
+const fotoOutSchema = fotoSchema.extend({ url: z.string() });
+
+const edicaoCroquiSchema = z.object({
+  trechoInicioM: z.number().min(-200).max(200).default(0),
+  trechoFimM: z.number().min(-200).max(200).default(0),
+  trechoLateralM: z.number().min(-60).max(60).default(0),
+  pecasM: z.array(z.number().min(-200).max(200)).max(40).default([]),
+  rotuloAoLongoM: z.number().min(-200).max(200).default(0),
+  rotuloLateralM: z.number().min(-60).max(60).default(0),
+  destaqueAoLongoM: z.number().min(-200).max(200).default(0),
+  destaqueLateralM: z.number().min(-60).max(60).default(0),
+  destaqueRaioExtraM: z.number().min(-40).max(120).default(0),
+});
+export type EdicaoCroqui = z.infer<typeof edicaoCroquiSchema>;
+
 const fichaFields = {
   protocolo: z.string().trim().max(60).default(""),
   ordemServico: z.string().trim().max(60).default(""),
@@ -77,6 +104,9 @@ const fichaFields = {
   amarracaoDistanciaM: z.number().min(0).max(10000).default(0),
   responsavelObra: z.string().trim().max(120).default(""),
   responsavelFuncao: z.string().trim().max(80).default(""),
+  fotos: z.array(fotoSchema).max(12).default([]),
+  edicaoCroqui: edicaoCroquiSchema.nullable().default(null),
+  baseImportadaJson: z.string().max(3000000).default(""),
 };
 
 const fichaOut = z.object({
@@ -135,6 +165,9 @@ const fichaOut = z.object({
   amarracaoDistanciaM: z.number(),
   responsavelObra: z.string(),
   responsavelFuncao: z.string(),
+  fotos: z.array(fotoOutSchema),
+  edicaoCroqui: edicaoCroquiSchema.nullable(),
+  baseImportadaJson: z.string(),
   updatedAt: z.string(),
 });
 
@@ -150,7 +183,20 @@ function parseLista<T>(json: string, item: z.ZodType<T>): T[] {
   }
 }
 
-function toOut(row: FichaRow): z.infer<typeof fichaOut> {
+async function toOut(ctx: Ctx, row: FichaRow): Promise<z.infer<typeof fichaOut>> {
+  const fotosBase = parseLista(row.fotosJson, fotoSchema);
+  const fotos = await Promise.all(
+    fotosBase.map(async (f) => ({ ...f, url: await ctx.blobs.getUrl(f.blobKey).catch(() => "") })),
+  );
+  let edicaoCroqui: EdicaoCroqui | null = null;
+  if (row.edicaoCroquiJson) {
+    try {
+      const parsed = edicaoCroquiSchema.safeParse(JSON.parse(row.edicaoCroquiJson));
+      edicaoCroqui = parsed.success ? parsed.data : null;
+    } catch {
+      edicaoCroqui = null;
+    }
+  }
   return {
     id: row.id,
     protocolo: row.protocolo,
@@ -207,6 +253,9 @@ function toOut(row: FichaRow): z.infer<typeof fichaOut> {
     amarracaoDistanciaM: row.amarracaoDistanciaM,
     responsavelObra: row.responsavelObra,
     responsavelFuncao: row.responsavelFuncao,
+    fotos,
+    edicaoCroqui,
+    baseImportadaJson: row.baseImportadaJson,
     updatedAt: row.updatedAt.toISOString(),
   };
 }
@@ -347,7 +396,7 @@ export const Actions = {
         .from(schema.fichas)
         .orderBy(desc(schema.fichas.id))
         .limit(args.limit);
-      return { fichas: rows.map(toOut) };
+      return { fichas: await Promise.all(rows.map((r) => toOut(ctx, r))) };
     },
   }),
 
@@ -358,11 +407,13 @@ export const Actions = {
     response: z.object({ ficha: fichaOut }),
     async handler(ctx, args) {
       const db = ctx.db<typeof schema>();
-      const { id, pecasLista, pontos, ...rest } = args;
+      const { id, pecasLista, pontos, fotos, edicaoCroqui, ...rest } = args;
       const values = {
         ...rest,
         pecasLista: JSON.stringify(pecasLista),
         pontos: JSON.stringify(pontos),
+        fotosJson: JSON.stringify(fotos),
+        edicaoCroquiJson: edicaoCroqui ? JSON.stringify(edicaoCroqui) : "",
       };
       const now = new Date();
       let row: FichaRow | undefined;
@@ -381,7 +432,7 @@ export const Actions = {
       }
       if (!row) throw new Error("Não foi possível salvar a ficha.");
       ctx.invalidateQueries();
-      return { ficha: toOut(row) };
+      return { ficha: await toOut(ctx, row) };
     },
   }),
 
@@ -517,6 +568,39 @@ export const Actions = {
           edificacoes: [],
         };
       }
+    },
+  }),
+
+  uploadFoto: defineAction({
+    description:
+      "Envia uma foto da intervenção (já comprimida no cliente) e devolve a chave/URL para anexar à ficha.",
+    request: z.object({
+      dataBase64: z.string().min(100).max(1200000),
+      mimeType: z.enum(["image/jpeg", "image/png", "image/webp"]),
+    }),
+    response: z.object({ blobKey: z.string(), url: z.string() }),
+    async handler(ctx, args) {
+      const binario = atob(args.dataBase64);
+      const bytes = new Uint8Array(binario.length);
+      for (let i = 0; i < binario.length; i++) bytes[i] = binario.charCodeAt(i);
+      if (bytes.length > 900000) {
+        throw new Error("Foto grande demais mesmo após a compressão. Tente outra imagem.");
+      }
+      const ext = args.mimeType === "image/png" ? "png" : args.mimeType === "image/webp" ? "webp" : "jpg";
+      const blobKey = `fotos/${crypto.randomUUID()}.${ext}`;
+      await ctx.blobs.put(blobKey, bytes, { contentType: args.mimeType });
+      return { blobKey, url: await ctx.blobs.getUrl(blobKey) };
+    },
+  }),
+
+  excluirFoto: defineAction({
+    description: "Remove o arquivo de uma foto da intervenção que foi desanexada da ficha.",
+    request: z.object({ blobKey: z.string().trim().min(1).max(200) }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(ctx, args) {
+      if (!args.blobKey.startsWith("fotos/")) return { ok: false };
+      await ctx.blobs.delete(args.blobKey).catch(() => undefined);
+      return { ok: true };
     },
   }),
 

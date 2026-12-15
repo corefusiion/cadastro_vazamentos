@@ -6,7 +6,7 @@
 import { existsSync } from "node:fs";
 import { dirname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
-import { acoes, type NomeAcao } from "./actions";
+import { acoes, pastaFotos, type NomeAcao } from "./actions";
 import { migrar, usandoPostgres } from "./db";
 
 const porta = Number(process.env.PORTA ?? process.env.PORT ?? 3000);
@@ -46,6 +46,26 @@ Bun.serve({
         const mensagem = e instanceof Error ? e.message : "Erro inesperado no servidor.";
         return Response.json({ error: mensagem }, { status: 400 });
       }
+    }
+
+    // Fotos da intervenção (standalone/fotos/).
+    if (url.pathname.startsWith("/fotos/")) {
+      const nome = url.pathname.slice("/fotos/".length);
+      const caminhoFoto = normalize(join(pastaFotos, nome));
+      if (caminhoFoto.startsWith(pastaFotos) && existsSync(caminhoFoto)) {
+        const tiposFoto: Record<string, string> = {
+          ".jpg": "image/jpeg",
+          ".jpeg": "image/jpeg",
+          ".png": "image/png",
+          ".webp": "image/webp",
+        };
+        return new Response(Bun.file(caminhoFoto), {
+          headers: {
+            "Content-Type": tiposFoto[caminhoFoto.slice(caminhoFoto.lastIndexOf("."))] ?? "application/octet-stream",
+          },
+        });
+      }
+      return new Response("Foto não encontrada.", { status: 404 });
     }
 
     // Arquivos estáticos do front (com fallback para o index.html).

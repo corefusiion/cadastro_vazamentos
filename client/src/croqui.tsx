@@ -12,6 +12,12 @@
 import { useRef, type PointerEvent as ReactPointerEvent } from "react";
 import { caminhoAoLongoVia, larguraVia, trechoRede, type Entorno } from "./geo";
 import { caixaSimbolo, caminhoSvgSimbolo, simboloDaPeca } from "./simbolos";
+import {
+  pontoBaseParaUtm,
+  type BaseImportada,
+  type EdicaoCroqui,
+  type ElementoEditavel,
+} from "./melhorias";
 
 export type LadoRua = "norte" | "centro" | "sul";
 
@@ -40,6 +46,94 @@ export interface CroquiData {
   centroUtm?: [number, number] | null;
   /** Ajuste manual do ponto: deslocamento em metros (leste, norte). */
   onMoverPonto?: (dxM: number, dyM: number) => void;
+  /** Edição manual fina (editor do croqui); null = automático. */
+  edicao?: EdicaoCroqui | null;
+  /** Camada de referência importada do DXF da base da Embasa. */
+  baseImportada?: BaseImportada | null;
+  /** Editor ligado: elementos ganham alças arrastáveis. */
+  editorAtivo?: boolean;
+  /** Arrasto de elemento: dx = ao longo da via (m), dy = lateral (m). */
+  onEditarElemento?: (elemento: ElementoEditavel, dxM: number, dyM: number, indicePeca?: number) => void;
+  /** Arrasto do ponto no croqui esquemático (variação em % da posição). */
+  onMoverPosicaoPct?: (deltaPct: number) => void;
+}
+
+const COR_BASE = "#9db3a8";
+
+/** Camada da base importada no croqui georreferenciado (UTM). */
+function CamadaBaseGeo({
+  base,
+  centro,
+  px,
+}: {
+  base: BaseImportada;
+  centro: [number, number];
+  px: (p: [number, number]) => [number, number];
+}) {
+  const S = 3.3;
+  return (
+    <g aria-label="Rede existente importada da base da Embasa" opacity="0.9">
+      {base.entidades.map((e, i) => {
+        const pontos = e.pontos.map((pt) => px(pontoBaseParaUtm(base, pt, centro)));
+        if (e.tipo === "circulo") {
+          const [x, y] = pontos[0] as [number, number];
+          return <circle key={i} cx={x} cy={y} r={Math.max(2, (e.raio ?? 1) * S)} fill="none" stroke={COR_BASE} strokeWidth="1.4" />;
+        }
+        if (e.tipo === "texto") {
+          const [x, y] = pontos[0] as [number, number];
+          const tamanho = Math.min(20, Math.max(9, (e.altura ?? 2.5) * S));
+          return (
+            <text key={i} x={x} y={y} fontSize={tamanho} fill="#7d9484" transform={`rotate(${-(e.rotacao ?? 0)} ${x} ${y})`}>
+              {e.texto}
+            </text>
+          );
+        }
+        const pts = pontos.map((pt) => pt.join(",")).join(" ");
+        return e.fechada ? (
+          <polygon key={i} points={pts} fill="none" stroke={COR_BASE} strokeWidth="1.4" strokeDasharray="5 3" />
+        ) : (
+          <polyline key={i} points={pts} fill="none" stroke={COR_BASE} strokeWidth="1.6" strokeDasharray="5 3" />
+        );
+      })}
+    </g>
+  );
+}
+
+/** Camada da base no croqui esquemático: normalizada para a folha. */
+function CamadaBaseEsquematica({ base }: { base: BaseImportada }) {
+  const { minX, minY, maxX, maxY } = base.extensao;
+  const largura = Math.max(1, maxX - minX);
+  const altura = Math.max(1, maxY - minY);
+  const escala = Math.min(720 / largura, 640 / altura);
+  const px = (pt: [number, number]): [number, number] => [
+    400 + (pt[0] - (minX + maxX) / 2) * escala,
+    380 - (pt[1] - (minY + maxY) / 2) * escala,
+  ];
+  return (
+    <g aria-label="Rede existente importada da base da Embasa (referência)" opacity="0.55">
+      {base.entidades.map((e, i) => {
+        const pontos = e.pontos.map(px);
+        if (e.tipo === "circulo") {
+          const [x, y] = pontos[0] as [number, number];
+          return <circle key={i} cx={x} cy={y} r={Math.max(2, (e.raio ?? 1) * escala)} fill="none" stroke={COR_BASE} strokeWidth="1.3" />;
+        }
+        if (e.tipo === "texto") {
+          const [x, y] = pontos[0] as [number, number];
+          return (
+            <text key={i} x={x} y={y} fontSize="12" fill="#7d9484" transform={`rotate(${-(e.rotacao ?? 0)} ${x} ${y})`}>
+              {e.texto}
+            </text>
+          );
+        }
+        const pts = pontos.map((pt) => pt.join(",")).join(" ");
+        return e.fechada ? (
+          <polygon key={i} points={pts} fill="none" stroke={COR_BASE} strokeWidth="1.3" strokeDasharray="5 3" />
+        ) : (
+          <polyline key={i} points={pts} fill="none" stroke={COR_BASE} strokeWidth="1.5" strokeDasharray="5 3" />
+        );
+      })}
+    </g>
+  );
 }
 
 export function fmt(n: number, casas = 2): string {
@@ -113,7 +207,7 @@ function CroquiGeo({ d }: { d: CroquiData }) {
   const centro = d.centroUtm as [number, number];
   const redes = parseRedesExistentes(d.redesExistentes);
   const rotuloNova = rotuloRede(`DN${fmt(d.diametroMm, 0)} ${d.material}`);
-  const trecho = trechoRede(entorno, centro, d.trechoM, d.ladoRua);
+  const trecho = trechoRede(entorno, centro, d.trechoM, d.ladoRua, d.edicao);
   const { geo } = trecho;
   const pecas = d.pecasTipos.filter(Boolean).slice(0, 8);
 
@@ -129,10 +223,20 @@ function CroquiGeo({ d }: { d: CroquiData }) {
     base[1] + geo.dir[1] * aoLongoM + geo.perp[1] * lateralM,
   ];
   const angSvg = -geo.anguloGraus;
-  const rotuloAoLongo = (pos: [number, number], textoRotulo: string, cor: string, tamanho = 17) => {
+  const rotuloAoLongo = (
+    pos: [number, number],
+    textoRotulo: string,
+    cor: string,
+    tamanho = 17,
+    arrastavel = false,
+  ) => {
     const [x, y] = px(pos);
     return (
-      <g key={`${textoRotulo}-${x}-${y}`} transform={`rotate(${angSvg} ${x} ${y})`}>
+      <g
+        key={`${textoRotulo}-${x}-${y}`}
+        transform={`rotate(${angSvg} ${x} ${y})`}
+        {...(arrastavel ? propsArrasto("rotulo") : {})}
+      >
         <rect x={x - 58} y={y - tamanho} width="116" height={tamanho + 4} fill="#ffffff" opacity="0.88" />
         <text x={x} y={y} fontSize={tamanho} fill={cor} textAnchor="middle" letterSpacing="0.5">
           {textoRotulo}
@@ -153,9 +257,48 @@ function CroquiGeo({ d }: { d: CroquiData }) {
     d.onMoverPonto(dxPx / S, -dyPx / S);
   };
 
+  const arrastoEditor = useRef<{ elemento: ElementoEditavel; indice: number; x: number; y: number } | null>(null);
+  const propsArrasto = (elemento: ElementoEditavel, indice = -1) =>
+    d.editorAtivo && d.onEditarElemento
+      ? {
+          style: { cursor: "grab", touchAction: "none" } as const,
+          role: "button" as const,
+          "aria-label": `Arrastar ${elemento === "peca" ? `peça ${indice + 1}` : elemento} no croqui`,
+          onPointerDown: (e: ReactPointerEvent) => {
+            arrastoEditor.current = { elemento, indice, x: e.clientX, y: e.clientY };
+            (e.target as Element).setPointerCapture(e.pointerId);
+            e.stopPropagation();
+          },
+          onPointerMove: (e: ReactPointerEvent) => {
+            const atual = arrastoEditor.current;
+            if (!atual || !svgRef.current || !d.onEditarElemento) return;
+            const rect = svgRef.current.getBoundingClientRect();
+            const escalaTela = 800 / rect.width;
+            const dxMundo = ((e.clientX - atual.x) * escalaTela) / S;
+            const dyMundo = (-(e.clientY - atual.y) * escalaTela) / S;
+            arrastoEditor.current = { ...atual, x: e.clientX, y: e.clientY };
+            const dxM = dxMundo * geo.dir[0] + dyMundo * geo.dir[1];
+            const dyM = dxMundo * geo.perp[0] + dyMundo * geo.perp[1];
+            d.onEditarElemento(atual.elemento, dxM, dyM, atual.indice);
+          },
+          onPointerUp: () => {
+            arrastoEditor.current = null;
+          },
+        }
+      : {};
+
   const [centroPx, centroPy] = px(centro);
-  const [trechoCx, trechoCy] = px(trecho.centro);
-  const raioDestaque = Math.max(14, d.trechoM / 2 + 8) * S;
+  const destaqueCentro = aoLongo(
+    trecho.centro,
+    d.edicao?.destaqueAoLongoM ?? 0,
+    d.edicao?.destaqueLateralM ?? 0,
+  );
+  const [trechoCx, trechoCy] = px(destaqueCentro);
+  const raioDestaque =
+    Math.max(6, Math.max(14, d.trechoM / 2 + 8) + (d.edicao?.destaqueRaioExtraM ?? 0)) * S;
+  const metadeGeo = Math.max(d.trechoM, 4) / 2;
+  const deMGeo = -metadeGeo + (d.edicao?.trechoInicioM ?? 0);
+  const ateMGeo = metadeGeo + (d.edicao?.trechoFimM ?? 0);
 
   return (
     <svg
@@ -251,6 +394,9 @@ function CroquiGeo({ d }: { d: CroquiData }) {
           );
         })}
 
+      {/* Rede existente importada da base da Embasa (referência) */}
+      {d.baseImportada ? <CamadaBaseGeo base={d.baseImportada} centro={centro} px={px} /> : null}
+
       {/* Redes existentes seguindo a curva da via */}
       {redes.map((rotulo, i) => {
         const off = [-3.2, 3.2, -1.6, 1.6, 0][i] ?? 0;
@@ -272,28 +418,40 @@ function CroquiGeo({ d }: { d: CroquiData }) {
       })}
 
       {/* Rede nova: continuação + trecho substituído, na curva da via */}
-      {(() => {
-        const metade = Math.max(d.trechoM, 4) / 2;
-        return (
-          <g fill="none">
-            <polyline points={caminho(caminhoAoLongoVia(geo, -105, -metade, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
-            <polyline points={caminho(caminhoAoLongoVia(geo, metade, 105, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
-            <polyline points={caminho(trecho.caminho)} stroke={VERMELHO} strokeWidth="4" />
-            <polyline points={caminho(trecho.caminho)} stroke="#ffffff" strokeWidth="1.1" strokeDasharray="7 6" />
-          </g>
-        );
-      })()}
-      {rotuloAoLongo(aoLongo(trecho.centro, 0, 2.4), rotuloNova, AZUL, 18)}
+      <g fill="none">
+        <polyline points={caminho(caminhoAoLongoVia(geo, -105, deMGeo, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
+        <polyline points={caminho(caminhoAoLongoVia(geo, ateMGeo, 105, trecho.lateral))} stroke={AZUL} strokeWidth="2" />
+        <polyline points={caminho(trecho.caminho)} stroke={VERMELHO} strokeWidth="4" />
+        <polyline points={caminho(trecho.caminho)} stroke="#ffffff" strokeWidth="1.1" strokeDasharray="7 6" />
+        {d.editorAtivo ? (
+          <polyline
+            points={caminho(trecho.caminho)}
+            stroke="transparent"
+            strokeWidth="18"
+            {...propsArrasto("trecho")}
+          />
+        ) : null}
+      </g>
+      {rotuloAoLongo(
+        aoLongo(trecho.centro, d.edicao?.rotuloAoLongoM ?? 0, 2.4 + (d.edicao?.rotuloLateralM ?? 0)),
+        rotuloNova,
+        AZUL,
+        18,
+        true,
+      )}
 
       {/* Símbolos das peças sobre o trecho */}
       {pecas.map((tipo, i) => {
         const t = pecas.length === 1 ? 0.5 : i / (pecas.length - 1);
-        const metade = Math.max(d.trechoM, 4) / 2;
-        const m = -metade + t * metade * 2;
+        const m = deMGeo + t * (ateMGeo - deMGeo) + (d.edicao?.pecasM[i] ?? 0);
         const pos = caminhoAoLongoVia(geo, m, m, trecho.lateral)[0] as [number, number];
         const [x, y] = px(pos);
         return (
-          <g key={`${tipo}-${i}`} transform={`translate(${x} ${y}) rotate(${angSvg}) translate(-19 -13) scale(0.85)`}>
+          <g
+            key={`${tipo}-${i}`}
+            transform={`translate(${x} ${y}) rotate(${angSvg}) translate(-19 -13) scale(0.85)`}
+            {...propsArrasto("peca", i)}
+          >
             <rect x="-2" y="-2" width="48" height="34" fill="#ffffff" opacity="0.85" />
             <SimboloPeca tipo={tipo} />
           </g>
@@ -327,6 +485,12 @@ function CroquiGeo({ d }: { d: CroquiData }) {
 
       {/* Área da intervenção + pontos A/B/A1/B1 */}
       <circle cx={trechoCx} cy={trechoCy} r={raioDestaque} fill="none" stroke={VERMELHO} strokeWidth="2.2" strokeDasharray="10 7" opacity="0.85" />
+      {d.editorAtivo ? (
+        <g transform={`translate(${trechoCx} ${trechoCy - raioDestaque})`} {...propsArrasto("destaque")}>
+          <rect x="-9" y="-9" width="18" height="18" fill="#ffffff" stroke={VERMELHO} strokeWidth="1.6" />
+          <path d="M-4 0h8M0 -4v8" stroke={VERMELHO} strokeWidth="1.4" />
+        </g>
+      ) : null}
       {(
         [
           [trecho.a, "A"],
@@ -336,8 +500,10 @@ function CroquiGeo({ d }: { d: CroquiData }) {
         ] as [[number, number], string][]
       ).map(([pos, rotulo]) => {
         const [x, y] = px(pos);
+        const elemento: ElementoEditavel | null =
+          rotulo === "A" ? "trecho-inicio" : rotulo === "B" ? "trecho-fim" : null;
         return (
-          <g key={rotulo}>
+          <g key={rotulo} {...(elemento ? propsArrasto(elemento) : {})}>
             <circle cx={x} cy={y} r="13" fill="#ffffff" stroke={AZUL} strokeWidth="1.4" />
             <text x={x} y={y + 4.5} textAnchor="middle" fontSize="12.5" fontWeight="600" fill="#43586c">
               {rotulo}
@@ -403,10 +569,55 @@ export function Croqui({ d }: { d: CroquiData }) {
   const redes = parseRedesExistentes(d.redesExistentes);
   const rotuloNova = rotuloRede(`DN${fmt(d.diametroMm, 0)} ${d.material}`);
   const leakX = 250 + (clamp(d.posicaoPct, 0, 100) / 100) * 320;
-  const redeY = d.ladoRua === "norte" ? 348 : d.ladoRua === "sul" ? 412 : 380;
   const trechoPx = clamp(d.trechoM * 13, 110, 430);
-  const trechoIni = clamp(leakX - trechoPx / 2, 120, 700);
-  const trechoFim = clamp(leakX + trechoPx / 2, 140, 760);
+  const pxPorM = clamp(trechoPx / Math.max(d.trechoM, 1), 4, 16);
+  const redeY =
+    (d.ladoRua === "norte" ? 348 : d.ladoRua === "sul" ? 412 : 380) -
+    (d.edicao?.trechoLateralM ?? 0) * 8;
+  const trechoIni = clamp(leakX - trechoPx / 2 + (d.edicao?.trechoInicioM ?? 0) * pxPorM, 60, 740);
+  const trechoFim = clamp(leakX + trechoPx / 2 + (d.edicao?.trechoFimM ?? 0) * pxPorM, 80, 780);
+  const rotuloX = leakX + (d.edicao?.rotuloAoLongoM ?? 0) * pxPorM;
+  const rotuloY = redeY - 30 - (d.edicao?.rotuloLateralM ?? 0) * 8;
+  const destaqueX = leakX + (d.edicao?.destaqueAoLongoM ?? 0) * pxPorM;
+  const destaqueY = redeY - (d.edicao?.destaqueLateralM ?? 0) * 8;
+  const destaqueR = Math.max(60, 148 + (d.edicao?.destaqueRaioExtraM ?? 0) * pxPorM);
+
+  const svgEsqRef = useRef<SVGSVGElement>(null);
+  const arrastoEsq = useRef<{ elemento: ElementoEditavel; indice: number; x: number; y: number } | null>(null);
+  const propsArrastoEsq = (elemento: ElementoEditavel, indice = -1) =>
+    d.editorAtivo && (d.onEditarElemento || d.onMoverPosicaoPct)
+      ? {
+          style: { cursor: "grab", touchAction: "none" } as const,
+          role: "button" as const,
+          "aria-label": `Arrastar ${elemento === "peca" ? `peça ${indice + 1}` : elemento} no croqui`,
+          onPointerDown: (e: ReactPointerEvent) => {
+            arrastoEsq.current = { elemento, indice, x: e.clientX, y: e.clientY };
+            (e.target as Element).setPointerCapture(e.pointerId);
+            e.stopPropagation();
+          },
+          onPointerMove: (e: ReactPointerEvent) => {
+            const atual = arrastoEsq.current;
+            if (!atual || !svgEsqRef.current) return;
+            const rect = svgEsqRef.current.getBoundingClientRect();
+            const escalaTela = 800 / rect.width;
+            const sx = (e.clientX - atual.x) * escalaTela;
+            const sy = (e.clientY - atual.y) * escalaTela;
+            arrastoEsq.current = { ...atual, x: e.clientX, y: e.clientY };
+            // Inverte a rotação de -16° do desenho esquemático.
+            const rad = (16 * Math.PI) / 180;
+            const lx = Math.cos(rad) * sx - Math.sin(rad) * sy;
+            const ly = Math.sin(rad) * sx + Math.cos(rad) * sy;
+            if (atual.elemento === "ponto") {
+              d.onMoverPosicaoPct?.((lx / 320) * 100);
+            } else {
+              d.onEditarElemento?.(atual.elemento, lx / pxPorM, -ly / 8, atual.indice);
+            }
+          },
+          onPointerUp: () => {
+            arrastoEsq.current = null;
+          },
+        }
+      : {};
   const pecas = d.pecasTipos.filter(Boolean).slice(0, 8);
 
   // Posições (y) das redes existentes dentro da via (320–440)
@@ -418,6 +629,7 @@ export function Croqui({ d }: { d: CroquiData }) {
 
   return (
     <svg
+      ref={svgEsqRef}
       viewBox="0 0 800 760"
       role="img"
       aria-label={`Croqui da intervenção em ${d.logradouro || "logradouro não informado"}, rede nova ${rotuloNova}`}
@@ -425,6 +637,7 @@ export function Croqui({ d }: { d: CroquiData }) {
       fontFamily="Arial, Helvetica, sans-serif"
     >
       <rect x="0" y="0" width="800" height="760" fill="#ffffff" />
+      {d.baseImportada ? <CamadaBaseEsquematica base={d.baseImportada} /> : null}
       <g transform="rotate(-16 400 380)">
         {/* Lotes / quadras (amarelo claro) */}
         {lotesTopoX.map((x, i) => (
@@ -507,19 +720,25 @@ export function Croqui({ d }: { d: CroquiData }) {
           strokeWidth="1.1"
           strokeDasharray="7 6"
         />
-        <rect x={leakX - 66} y={redeY - 30} width="132" height="22" fill="#ffffff" opacity="0.9" />
-        <text x={leakX} y={redeY - 13} fontSize="19" fill={AZUL} textAnchor="middle" letterSpacing="0.5">
-          {rotuloNova}
-        </text>
+        {d.editorAtivo ? (
+          <line x1={trechoIni} y1={redeY} x2={trechoFim} y2={redeY} stroke="transparent" strokeWidth="20" {...propsArrastoEsq("trecho")} />
+        ) : null}
+        <g {...propsArrastoEsq("rotulo")}>
+          <rect x={rotuloX - 66} y={rotuloY} width="132" height="22" fill="#ffffff" opacity="0.9" />
+          <text x={rotuloX} y={rotuloY + 17} fontSize="19" fill={AZUL} textAnchor="middle" letterSpacing="0.5">
+            {rotuloNova}
+          </text>
+        </g>
 
         {/* Símbolos das peças sobre o trecho novo */}
         {pecas.map((tipo, i) => {
           const x =
-            pecas.length === 1
+            (pecas.length === 1
               ? leakX
-              : trechoIni + 18 + (i * (trechoFim - trechoIni - 36)) / (pecas.length - 1);
+              : trechoIni + 18 + (i * (trechoFim - trechoIni - 36)) / (pecas.length - 1)) +
+            (d.edicao?.pecasM[i] ?? 0) * pxPorM;
           return (
-            <g key={`${tipo}-${i}`} transform={`translate(${x - 19} ${redeY - 13}) scale(0.85)`}>
+            <g key={`${tipo}-${i}`} transform={`translate(${x - 19} ${redeY - 13}) scale(0.85)`} {...propsArrastoEsq("peca", i)}>
               <rect x="-2" y="-2" width="48" height="34" fill="#ffffff" opacity="0.85" />
               <SimboloPeca tipo={tipo} />
             </g>
@@ -540,8 +759,14 @@ export function Croqui({ d }: { d: CroquiData }) {
         ) : null}
 
         {/* Círculo preto de destaque da intervenção */}
-        <circle cx={leakX} cy={redeY} r="148" fill="none" stroke="#c25e4e" strokeWidth="2.2" strokeDasharray="10 7" opacity="0.85" />
-        <circle cx={leakX} cy={redeY} r="160" fill="none" stroke="#c25e4e" strokeWidth="0.8" opacity="0.4" />
+        <circle cx={destaqueX} cy={destaqueY} r={destaqueR} fill="none" stroke="#c25e4e" strokeWidth="2.2" strokeDasharray="10 7" opacity="0.85" />
+        <circle cx={destaqueX} cy={destaqueY} r={destaqueR + 12} fill="none" stroke="#c25e4e" strokeWidth="0.8" opacity="0.4" />
+        {d.editorAtivo ? (
+          <g transform={`translate(${destaqueX} ${destaqueY - destaqueR})`} {...propsArrastoEsq("destaque")}>
+            <rect x="-9" y="-9" width="18" height="18" fill="#ffffff" stroke="#c25e4e" strokeWidth="1.6" />
+            <path d="M-4 0h8M0 -4v8" stroke="#c25e4e" strokeWidth="1.4" />
+          </g>
+        ) : null}
 
         {/* Pontos A, B, A1, B1 */}
         {([
@@ -549,14 +774,18 @@ export function Croqui({ d }: { d: CroquiData }) {
           [trechoFim, redeY, "B"],
           [trechoIni, redeY - 64, "A1"],
           [trechoFim, redeY + 64, "B1"],
-        ] as [number, number, string][]).map(([x, y, rotulo]) => (
-          <g key={rotulo}>
+        ] as [number, number, string][]).map(([x, y, rotulo]) => {
+          const elemento: ElementoEditavel | null =
+            rotulo === "A" ? "trecho-inicio" : rotulo === "B" ? "trecho-fim" : null;
+          return (
+          <g key={rotulo} {...(elemento ? propsArrastoEsq(elemento) : {})}>
             <circle cx={x} cy={y} r="13" fill="#ffffff" stroke="#5f7d95" strokeWidth="1.4" />
             <text x={x} y={y + 4.5} textAnchor="middle" fontSize="12.5" fontWeight="600" fill="#43586c">
               {rotulo}
             </text>
           </g>
-        ))}
+          );
+        })}
         <line x1={trechoIni} y1={redeY - 14} x2={trechoIni} y2={redeY - 50} stroke="#a8bfd2" strokeWidth="1" strokeDasharray="3 3" />
         <line x1={trechoFim} y1={redeY + 14} x2={trechoFim} y2={redeY + 50} stroke="#a8bfd2" strokeWidth="1" strokeDasharray="3 3" />
 
@@ -572,6 +801,13 @@ export function Croqui({ d }: { d: CroquiData }) {
         <text x={leakX} y={redeY + 44} textAnchor="middle" fontSize="13.5" fill="#9a4a3c">
           {`${fmt(d.trechoM)} m substituídos`}
         </text>
+        {d.editorAtivo ? (
+          <g transform={`translate(${leakX} ${redeY})`} {...propsArrastoEsq("ponto")}>
+            <circle r="16" fill="transparent" />
+            <circle r="7" fill="#ffffff" stroke="#c25e4e" strokeWidth="2.2" />
+            <circle r="2.4" fill="#c25e4e" />
+          </g>
+        ) : null}
       </g>
 
       {/* Norte */}
@@ -588,7 +824,15 @@ export function Croqui({ d }: { d: CroquiData }) {
   );
 }
 
-export function LegendaCroqui({ temRegistro, temRamal }: { temRegistro: boolean; temRamal: boolean }) {
+export function LegendaCroqui({
+  temRegistro,
+  temRamal,
+  temBaseImportada = false,
+}: {
+  temRegistro: boolean;
+  temRamal: boolean;
+  temBaseImportada?: boolean;
+}) {
   const item = "flex items-center gap-2 text-[11px] leading-tight text-[#555]";
   return (
     <div className="flex flex-wrap gap-x-5 gap-y-2">
@@ -608,6 +852,12 @@ export function LegendaCroqui({ temRegistro, temRamal }: { temRegistro: boolean;
         <span className={item}><SimboloPeca tipo="REGISTRO" tamanho={0.8} /> Registro</span>
       ) : null}
       {temRamal ? <span className={item}>Ramal / hidrômetro</span> : null}
+      {temBaseImportada ? (
+        <span className={item}>
+          <svg width="34" height="10" aria-hidden="true"><line x1="1" y1="5" x2="33" y2="5" stroke={COR_BASE} strokeWidth="2" strokeDasharray="5 3" /></svg>
+          Rede existente importada da base (DXF)
+        </span>
+      ) : null}
     </div>
   );
 }

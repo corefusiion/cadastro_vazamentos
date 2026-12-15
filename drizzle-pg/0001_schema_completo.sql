@@ -57,6 +57,9 @@ CREATE TABLE IF NOT EXISTS fichas (
   amarracao_distancia_m double precision NOT NULL DEFAULT 0,
   responsavel_obra text NOT NULL DEFAULT '',
   responsavel_funcao text NOT NULL DEFAULT '',
+  fotos_json text NOT NULL DEFAULT '[]',
+  edicao_croqui_json text NOT NULL DEFAULT '',
+  base_importada_json text NOT NULL DEFAULT '',
   created_at bigint NOT NULL DEFAULT 0,
   updated_at bigint NOT NULL DEFAULT 0
 );

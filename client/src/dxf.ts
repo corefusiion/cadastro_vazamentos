@@ -16,6 +16,7 @@ import {
 } from "./geo";
 import { parseRedesExistentes, rotuloRede, fmt } from "./croqui";
 import { SIMBOLOS } from "./simbolos";
+import type { BaseImportada, EdicaoCroqui } from "./melhorias";
 
 export interface PecaDxf {
   tipo: string;
@@ -81,6 +82,12 @@ export interface FichaDxf {
   utmE: number;
   utmN: number;
   entorno: Entorno | null;
+  /** Edição manual do croqui (editor); null = automático. */
+  edicao?: EdicaoCroqui | null;
+  /** Camada de referência importada do DXF da base da Embasa. */
+  baseImportada?: BaseImportada | null;
+  /** Quantidade de fotos anexadas (vai como texto na folha do DXF). */
+  fotosQtd?: number;
 }
 
 // Layers do padrão Embasa (nome | cor ACI | linetype)
@@ -386,7 +393,7 @@ const dataBr = (iso: string): string => {
 export function gerarDxf(f: FichaDxf): string {
   const georreferenciado = f.utmE > 0 && f.utmN > 0;
   const centro: [number, number] = georreferenciado ? [f.utmE, f.utmN] : [0, 0];
-  const trecho = trechoRede(f.entorno, centro, f.trechoM, f.ladoRua);
+  const trecho = trechoRede(f.entorno, centro, f.trechoM, f.ladoRua, f.edicao);
   const { geo } = trecho;
   const rotuloNova = rotuloRede(`DN${fmt(f.diametroMm, 0)} ${f.material}`);
   const redesExistentes = parseRedesExistentes(f.redesExistentes);
@@ -454,10 +461,23 @@ export function gerarDxf(f: FichaDxf): string {
     bb.par(0, "ENDTAB");
   }
 
-  // LAYER
+  // LAYER (padrão Embasa + layers originais da base importada)
+  const sanitizarLayer = (nome: string): string =>
+    nome.replace(/[<>/\\":;?*|=`,]/g, "_").slice(0, 255) || "BASE_IMPORTADA";
+  const layersBase = new Map<string, string>();
+  for (const layer of f.baseImportada?.layers ?? []) {
+    const limpo = sanitizarLayer(layer);
+    if (!LAYERS.some(([nome]) => nome === limpo)) layersBase.set(layer, limpo);
+  }
+  const todasLayers: [string, number, string][] = [
+    ...LAYERS,
+    ...[...new Set(layersBase.values())].map(
+      (nome) => [nome, 8, "Continuous"] as [string, number, string],
+    ),
+  ];
   {
-    const dono = tabela("LAYER", LAYERS.length);
-    for (const [nome, cor, linetype] of LAYERS) {
+    const dono = tabela("LAYER", todasLayers.length);
+    for (const [nome, cor, linetype] of todasLayers) {
       entrada("LAYER", dono, "AcDbLayerTableRecord", nome);
       bb.pares([70, nome === "Defpoints" ? 1 : 0], [62, cor], [6, linetype]);
     }
@@ -636,6 +656,39 @@ export function gerarDxf(f: FichaDxf): string {
     );
   }
 
+  // Rede existente importada da base da Embasa, nos layers originais.
+  if (f.baseImportada) {
+    const base = f.baseImportada;
+    const centroBase: [number, number] = [
+      (base.extensao.minX + base.extensao.maxX) / 2,
+      (base.extensao.minY + base.extensao.maxY) / 2,
+    ];
+    const converter = (pt: [number, number]): [number, number] => {
+      if (base.coordenadas === "utm" && georreferenciado) return pt;
+      // Base local ancorada no centro; base UTM sem ficha georreferenciada
+      // é trazida para a origem para não explodir as extensões do desenho.
+      return [centro[0] + (pt[0] - centroBase[0]), centro[1] + (pt[1] - centroBase[1])];
+    };
+    for (const e of base.entidades) {
+      const layer = layersBase.get(e.layer) ?? sanitizarLayer(e.layer);
+      const pontos = e.pontos.map(converter);
+      if (e.tipo === "circulo") {
+        const [x, y] = pontos[0] as [number, number];
+        circulo(bb, ctxModelo, layer, x, y, e.raio ?? 1);
+      } else if (e.tipo === "texto") {
+        const [x, y] = pontos[0] as [number, number];
+        texto(bb, ctxModelo, layer, x, y, e.altura ?? 2.5, e.texto ?? "", {
+          rotacao: e.rotacao ?? 0,
+        });
+      } else if (e.tipo === "linha" && pontos.length >= 2) {
+        const [p1, p2] = pontos as [[number, number], [number, number]];
+        linha(bb, ctxModelo, layer, p1[0], p1[1], p2[0], p2[1]);
+      } else {
+        polilinha(bb, ctxModelo, layer, pontos, e.fechada ?? false);
+      }
+    }
+  }
+
   // Redes existentes (seguindo a curva da via, rotuladas DN+material)
   const offsetsExistentes = [-3.2, 3.2, -1.6, 1.6, 0];
   redesExistentes.forEach((rotulo, i) => {
@@ -651,10 +704,16 @@ export function gerarDxf(f: FichaDxf): string {
   // Rede nova: continuação existente + trecho executado/projetado,
   // seguindo o traçado real da via.
   const metadeTrecho = Math.max(f.trechoM, 4) / 2;
-  polilinha(bb, ctxModelo, "TUBOAGUA", caminhoAoLongoVia(geo, -raio * 0.92, -metadeTrecho, trecho.lateral));
-  polilinha(bb, ctxModelo, "TUBOAGUA", caminhoAoLongoVia(geo, metadeTrecho, raio * 0.92, trecho.lateral));
+  const deMTrecho = -metadeTrecho + (f.edicao?.trechoInicioM ?? 0);
+  const ateMTrecho = metadeTrecho + (f.edicao?.trechoFimM ?? 0);
+  polilinha(bb, ctxModelo, "TUBOAGUA", caminhoAoLongoVia(geo, -raio * 0.92, deMTrecho, trecho.lateral));
+  polilinha(bb, ctxModelo, "TUBOAGUA", caminhoAoLongoVia(geo, ateMTrecho, raio * 0.92, trecho.lateral));
   polilinha(bb, ctxModelo, "REDE_PROJ", trecho.caminho);
-  const posRotuloNova = aoLongo(trecho.centro, 0, 2.2);
+  const posRotuloNova = aoLongo(
+    trecho.centro,
+    f.edicao?.rotuloAoLongoM ?? 0,
+    2.2 + (f.edicao?.rotuloLateralM ?? 0),
+  );
   texto(bb, ctxModelo, "TEXTOTUBOAGUA", posRotuloNova[0], posRotuloNova[1], 2.6, rotuloNova, {
     rotacao: geo.anguloGraus, centro: true,
   });
@@ -669,7 +728,7 @@ export function gerarDxf(f: FichaDxf): string {
   const pecas = f.pecasLista.filter((p) => p.tipo.trim());
   pecas.forEach((peca, i) => {
     const t = pecas.length === 1 ? 0.5 : i / (pecas.length - 1);
-    const m = -metadeTrecho + t * metadeTrecho * 2;
+    const m = deMTrecho + t * (ateMTrecho - deMTrecho) + (f.edicao?.pecasM[i] ?? 0);
     const [x, y] = caminhoAoLongoVia(geo, m, m, trecho.lateral)[0] as [number, number];
     const numeroInformado = f.pontos[i]?.numeroPeca.replace(/\D/g, "") ?? "";
     const numero = numeroInformado || String(i + 1);
@@ -709,7 +768,15 @@ export function gerarDxf(f: FichaDxf): string {
   }
 
   // Círculo de destaque da intervenção + pontos A/B/A1/B1
-  circulo(bb, ctxModelo, "PADRAO", trecho.centro[0], trecho.centro[1], Math.max(14, f.trechoM / 2 + 8));
+  const destaqueCentro = aoLongo(
+    trecho.centro,
+    f.edicao?.destaqueAoLongoM ?? 0,
+    f.edicao?.destaqueLateralM ?? 0,
+  );
+  circulo(
+    bb, ctxModelo, "PADRAO", destaqueCentro[0], destaqueCentro[1],
+    Math.max(6, Math.max(14, f.trechoM / 2 + 8) + (f.edicao?.destaqueRaioExtraM ?? 0)),
+  );
   const pontosMarcados: [string, [number, number]][] = [
     ["A", trecho.a], ["B", trecho.b], ["A1", trecho.a1], ["B1", trecho.b1],
   ];
@@ -826,6 +893,18 @@ export function gerarDxf(f: FichaDxf): string {
   }
   if (f.obsAdministrativo.trim()) {
     linhaTexto(`OBSERVACAO DO ADMINISTRATIVO: ${f.obsAdministrativo}`, 2.3, "TP_TEXTO_OBSERVAÇÕES");
+  }
+  if (f.baseImportada) {
+    linhaTexto(
+      `CAMADA DE REFERENCIA IMPORTADA DA BASE EMBASA: ${f.baseImportada.nomeArquivo} (${f.baseImportada.totalEntidades} ENTIDADES, LAYERS ORIGINAIS)`,
+      1.9, "PADRAO",
+    );
+  }
+  if ((f.fotosQtd ?? 0) > 0) {
+    linhaTexto(
+      `REGISTRO FOTOGRAFICO: ${f.fotosQtd} FOTO(S) DA INTERVENCAO ANEXADA(S) A FICHA`,
+      1.9, "PADRAO",
+    );
   }
   linhaTexto(
     "LEGENDA: TUBOAGUA = REDE EXISTENTE | REDE_PROJ (TRACEJADO) = TRECHO NOVO/SUBSTITUIDO | CIRCULO = AREA DA INTERVENCAO",
